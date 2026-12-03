@@ -1,5 +1,17 @@
 # 更新记录
 
+## v0.2.23 b542–b543 RDNA3 深度优化：IQ3_S 单路反超 0.1.43、IQ4_XS 提速 10%–21%（2026-12-03）
+
+- **引擎改动**：
+  - 多卡分层支持 `STRATA_HC_REQ8=1`（`WeightTable::load_hc_q8` 按层过滤、`prefill.cpp` `bf16_proj` 按卡 `scratch[64]`、`generate.cpp` 解除多卡限制与按卡加载），释放 ~0.51 GiB 显存回补专家缓存并解锁单发射 `STRATA_GR_FUSED=1`。
+  - 补齐流水线窗口下的 `STRATA_LAB_RDNA_ROUTE_PUBLISH=1`（`route_publish_all` / `native_router_top10_publish`）。
+  - 合入上游 PR #7353 HIP wave32 IQ2/IQ3 内核；新增 `Q5_0` 中心化 8-lane DPP `Split<6>`（覆盖 UD-IQ4_XS 33/48 下投影层，实测 665–712 GB/s）、`IQ4_XS` `Split<23>::apply_u` + `EdGrid<23>` 及 `expdec` DPP 归约补齐；双 7900 XTX 上 `iq_multi_parity` 与 `expdec_bench` 均 0 失败。
+  - 修复 `PleTable::gather_batch` 在 `--ple-io ram` 下多余的 `madvise` 与重复锁、双路 `slot_mtp` 漏共享 `--mtp-q4 all` `dense4_`、`Verifier::sample_rows` O(S²) 惩罚构建与分页拷贝、单路 `pl_adapt()` 关键路径阻塞；新增默认关闭的 `STRATA_MTP_GREEDY_PENALTY=1`。
+- **三组交错正式门（两档统一运行开关：`HC_REQ8 + GR_FUSED + ROUTE_PUBLISH + RDNA_MMVQ + COMBINE_CPU + FUSE_WAIT + POOL_DEP + EXPDEC=0 + GU_SWIGLU + RDNA_KQ_ALL + SPEC_COST`，关闭 `IO_PREFETCH/PF_GATE/LOOKAHEAD`）**：
+  - **IQ3_S（同窗对决现役 0.1.43）**：r1 11/12 胜；r2 两条单路 3/3 正式反超（中文单 132.5→136.5 +3.0%、首字 0.37→0.22s；代码单 169.1→170.9 +1.1%、每窗 14.32→13.78 ms）；双路单步快 3.4%–7.8%（代码双引擎 274.3 vs 273.8 rows/s，HTTP 合计差异归因于 0.1.43 批处理槽未施加 `presence_penalty=1.5`）。v9 100 题质量门 85/100（100 题中位速度 140.1→146.9 tok/s），冷 10K 预填充 1749.9 tok/s。
+  - **UD-IQ4_XS（同窗对决旧 dev/0.2.23，24/24 全胜）**：r2 中位数 103.2→115.1（+11.5%）、154.4→170.3（+10.3%）、115.0→139.2（+21.0%）、189.2→221.1（+16.9%，引擎 207.5→251.9 rows/s）；v5 30 题 28/30，冷 10K 预填充 1319.0 tok/s。
+- 详见[基准记录](benchmarks/2026-12-03-v0223-b543.md)，公开模板 `rdna3/dual-xxs.template.json` 已同步更新。`main` 未动。
+
 ## v0.2.23 迁移完成（2026-11-28）
 
 - 导入上游 v0.2.23（Qwen 引擎 0.1.70）到 `vendor-0223`，与 dev/0.2.22 已验证配置合并为 `dev/0.2.23`（合并 `90551fa`）。fork 保留的全部引擎改动干净合入：双方都改过的三个文件（`CMakeLists.txt`、`expert_source.hpp/.cpp`）自动合并，仅 `AGENTS.md` 按 v0.2.22 迁移的先例取 fork 侧。

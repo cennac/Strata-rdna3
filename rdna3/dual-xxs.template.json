@@ -135,7 +135,7 @@
     "STRATA_HYBRID_WINDOWS": "1",
     "STRATA_HYBRID_PENALTIES": "1",
     "STRATA_SH_STREAM": "1",
-    "STRATA_POOL_DEP": "0",
+    "STRATA_POOL_DEP": "1",
     "STRATA_SPLIT_CPU_SHARE": "0",
     "LD_LIBRARY_PATH": "@ROCM@/lib:@ROCM@/lib/llvm/lib",
     "ROCM_PATH": "@ROCM@",
@@ -153,7 +153,19 @@
     "STRATA_ATTN_LANECELL": "1",
     "STRATA_ATTN_MERGE_V2": "1",
     "STRATA_SMALL_UNR": "3",
-    "STRATA_EXPDEC": "1",
+    "STRATA_EXPDEC": "0",
+    "STRATA_GU_SWIGLU": "1",
+    "STRATA_HC_REQ8": "1",
+    "STRATA_GR_FUSED": "1",
+    "STRATA_LAB_RDNA_ROUTE_PUBLISH": "1",
+    "STRATA_LAB_RDNA_MMVQ": "1",
+    "STRATA_LAB_RDNA_COMBINE_CPU": "1",
+    "STRATA_FUSE_WAIT": "1",
+    "STRATA_RDNA_KQ_ALL": "1",
+    "STRATA_SPEC_COST": "1",
+    "STRATA_IO_PREFETCH": "0",
+    "STRATA_IO_PF_GATE": "0",
+    "STRATA_LOOKAHEAD": "0",
     "STRATA_GFX11_DEFAULTS": "0"
   },
   "lib_dirs": [
@@ -170,12 +182,12 @@
   "max_active_requests": 2,
   "deployment": {
     "framework": "Strata",
-    "version": "0.2.22-rdna3.1",
-    "engine_version": "0.1.69",
-    "optimization": "RDNA3 penalty pipeline + RDNA GR read + gfx1100 exact subset + EXPDEC + SH stream + aux auto + pool12 + fixed-zero PCIe graph",
-    "revision": "v0222-migrated-shstream-aux-pool12-zero-pcie-exact-expdec-rdnagr",
+    "version": "0.2.23-rdna3.2",
+    "engine_version": "0.1.70",
+    "optimization": "RDNA3 multi-GPU HC_REQ8 + GR_FUSED + pipelined route publish + RDNA MMVQ/KQ + combine CPU + GU_SWIGLU + PR #7353/Q5_0 DPP + POOL_DEP + fixed-zero PCIe graph",
+    "revision": "v0223-b543-rdna3-unified",
     "weights_variant": "GSQ-RCO IQ3_XXS",
-    "upstream_version": "0.2.22",
-    "rdna3_revision": 1
+    "upstream_version": "0.2.23",
+    "rdna3_revision": 2
   }
 }
