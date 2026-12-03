@@ -3978,18 +3978,22 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
     if (w->q8_scale != nullptr) {
-        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch on this stream
-        static uint16_t* scratch = nullptr;
-        static int64_t cap = 0;
-        if (w->elements > cap) {
-            if (scratch) cudaFree(scratch);
-            if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
-                scratch = nullptr; cap = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
-            }
-            cap = w->elements;
+        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch per device on this stream
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+            err = "prefill: invalid device for STRATA_HC_REQ8 scratch"; return false;
         }
-        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
-        wb = scratch;
+        static uint16_t* scratch[64] = {};
+        static int64_t cap[64] = {};
+        if (w->elements > cap[dev]) {
+            if (scratch[dev]) cudaFree(scratch[dev]);
+            if (cudaMalloc((void**) &scratch[dev], (size_t) w->elements * 2) != cudaSuccess) {
+                scratch[dev] = nullptr; cap[dev] = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
+            }
+            cap[dev] = w->elements;
+        }
+        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch[dev], (long long) w->elements, stream);
+        wb = scratch[dev];
     }
     const bool ct = g_cold.begin();
     gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);

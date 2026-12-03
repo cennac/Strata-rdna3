@@ -514,6 +514,7 @@ private:
     std::vector<float*> slot_bias_dev_;                  ///< per slot: its logit bias on the device (null = none)
     std::vector<std::vector<int32_t>> slot_tail_;        ///< per slot: its reply tail for the penalty window (set_slot_history)
     int32_t* slot_hist_d_ = nullptr;                     ///< the penalty-history rows of the current batch window (device)
+    int32_t* slot_hist_h_ = nullptr;                     ///< persistent pinned host staging for slot_hist_d_
     size_t slot_hist_cap_ = 0;
     bool sample_rows(int S, std::string& err);
     int slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows, std::string& err);   ///< the sampled slots' rows of the last batch window

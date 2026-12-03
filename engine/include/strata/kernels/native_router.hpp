@@ -23,6 +23,10 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
 void native_router_top10_publish_res(const float* logits, int32_t* ids, float* weights, int n_tok, const float* x,
                                      const int32_t* d_res, int n_expert, int64_t n, float* x_out, int32_t* ids_out,
                                      uint32_t* seq, void* stream);
+/// STRATA_LAB_RDNA_ROUTE_PUBLISH (always-publish / pipelined windows): native_router_top10_multi's rows plus
+/// doorbell_publish (x, ids and optional weights, whatever the residency) and the ring increment in one launch, 1..8 tokens.
+void native_router_top10_publish(const float* logits, int32_t* ids, float* weights, int n_tok, const float* x,
+                                 int64_t n, float* x_out, int32_t* ids_out, float* w_out, uint32_t* seq, void* stream);
 /// The same contract for a model family's (experts, top-k): 512 / 10 (Flash-Next: the two calls above, unchanged) and
 /// 256 / 8 (Qwen3.6-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
 bool native_router_topk_supported(int n_expert, int k);

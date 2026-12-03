@@ -103,6 +103,15 @@ bool mtp_catchup_all() {
     }();
     return on;
 }
+// Opt-in STRATA_MTP_GREEDY_PENALTY=1: apply the request/slot's penalty window to greedy MTP draft logits
+// before argmax (target verifier still verifies every draft against exact target logits).
+bool greedy_pen_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_GREEDY_PENALTY");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 // STRATA_MTP_Q8_SM60=1 (opt-in, with STRATA_Q8_SM60=1): the drafter's own Q8_0 matrices (the draft head's subset,
 // the projections) run on the Pascal GEMV too (the drafts differ in rounding only: the Pascal kernel sums in another
 // order; the replies do not depend on the drafts)
@@ -221,7 +230,7 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
-    if (dense4_) cudaFree(dense4_);
+    if (owns_weights_ && dense4_) cudaFree(dense4_);
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);
@@ -232,7 +241,7 @@ MtpDrafter::~MtpDrafter() {
     if (bm_arena_) cudaFree(bm_arena_);
     if (cparams_) cudaFree(cparams_);
     if (cring_) cudaFree(cring_);
-    if (dinv_) cudaFree(dinv_);
+    if (owns_draft_head_ && dinv_) cudaFree(dinv_);
     if (cscratch_) cudaFree(cscratch_);
     if (h_cparams_) cudaFreeHost(h_cparams_);
     if (h_chist_) cudaFreeHost(h_chist_);
@@ -368,6 +377,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             return false;
         }
         dense_ = shared->dense_;
+        dense4_ = shared->dense4_;
+        q4_off_ = shared->q4_off_;
         experts_ = shared->experts_;
         native_experts_ = shared->native_experts_;
         expert_layout_ = shared->expert_layout_;
@@ -868,6 +879,64 @@ void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t 
     coupled_hist_base(tail, n_tail, next, h, h_chist_ + (kCoupledHistCap - h));
 }
 
+bool MtpDrafter::setup_greedy_penalty(const MtpDrafter* shared, std::string& err) {
+    if (greedy_pen_ok_) return true;
+    const size_t ring = (size_t) (kCoupledHistCap + max_t_) * sizeof(int32_t);
+    if (cparams_ == nullptr) {
+        if (cudaMalloc((void**) &cparams_, sizeof(strata::kernels::SamplerParams)) != cudaSuccess ||
+            cudaMalloc((void**) &cring_, ring) != cudaSuccess ||
+            !mapped(sizeof(strata::kernels::SamplerParams), (void**) &h_cparams_, (void**) &m_cparams_) ||
+            !mapped((size_t) kCoupledHistCap * sizeof(int32_t), (void**) &h_chist_, (void**) &m_chist_)) {
+            err = "mtp: greedy penalty buffers do not fit";
+            return false;
+        }
+        cudaMemset(cring_, 0xff, ring);
+        *h_cparams_ = strata::kernels::SamplerParams{};
+        h_cparams_->penalty_last_n = 0;
+        std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
+        vram_ += sizeof(strata::kernels::SamplerParams) + ring;
+    }
+    if (dhead_ != nullptr && dinv_ == nullptr) {
+        if (shared != nullptr && shared->dinv_ != nullptr) {
+            dinv_ = shared->dinv_;
+        } else {
+            std::vector<int32_t> sub((size_t) n_dvocab_), inv((size_t) n_vocab_, -1);
+            cudaMemcpy(sub.data(), dvocab_, sub.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < sub.size(); ++i)
+                if (sub[i] >= 0 && sub[i] < n_vocab_ && inv[(size_t) sub[i]] < 0) inv[(size_t) sub[i]] = (int32_t) i;
+            if (cudaMalloc((void**) &dinv_, inv.size() * sizeof(int32_t)) != cudaSuccess) {
+                err = "mtp: greedy penalty token map does not fit";
+                return false;
+            }
+            cudaMemcpy(dinv_, inv.data(), inv.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            vram_ += inv.size() * sizeof(int32_t);
+        }
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = std::string("mtp: greedy penalty setup: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    greedy_pen_ok_ = true;
+    if (shared == nullptr)
+        std::fprintf(stderr, "strata mtp: penalty-aware greedy drafting enabled (STRATA_MTP_GREEDY_PENALTY=1, %lld draft logits)\n",
+                     (long long) (dhead_ != nullptr ? n_dvocab_ : n_vocab_));
+    return true;
+}
+
+void MtpDrafter::set_greedy_penalty(const strata::kernels::SamplerParams& sp, const int32_t* tail, int64_t n_tail, int32_t next) {
+    if (!greedy_pen_ok_ || h_cparams_ == nullptr || h_chist_ == nullptr) return;
+    const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+    if (!pen) {
+        h_cparams_->penalty_last_n = 0;
+        greedy_pen_armed_ = true;
+        return;
+    }
+    *h_cparams_ = sp;
+    const int h = coupled_hist_len(sp.penalty_last_n, kCoupledHistCap);
+    coupled_hist_base(tail, n_tail, next, h, h_chist_ + (kCoupledHistCap - h));
+    greedy_pen_armed_ = true;
+}
+
 namespace {
 // #474: what to change when the draft head's token subset does not fit the VRAM left - a smaller subset that setup
 // ships (data/draft_vocab_*.bin; their token counts below), and how to pick it.  The start used to stop at "the draft
@@ -1015,6 +1084,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                              "drafting runs over the full head. Install a subset (tools/draft_vocab.py) to use it\n");
     }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
+    if (greedy_pen_env() && !setup_greedy_penalty(shared, err)) return false;
     return true;
 }
 
@@ -1533,6 +1603,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
             return true;
         }
+        if (greedy_pen_rec_ && T == 1) {
+            coupled_draft_penalize(head_logits_, (int) nv, sub ? dinv_ : nullptr, (int) n_vocab_, cparams_, cring_,
+                                   kCoupledHistCap, coupled_j_, cs);
+        }
         if (argmax_rows_wanted()) {
             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
         } else {
@@ -1605,7 +1679,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     g_mp.base = 0;
     bool ok = true;
     // coupled: the request's chain and the penalty history's base, for this round's drafts
-    if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
+    if (coupled || greedy_pen_ok_) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
     // the catch-up: the layer's front for the window's T cells (their K/V), then its rest for row a only, on row
     // a's intermediates copied to row 0, at the cell the host staged in step row 2*max_t - 1; the draft chain is
     // one graph per step (`capture_step`) so the host can stop it when a draft is unlikely
@@ -1623,14 +1697,17 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
             native_quantize_q8_1(mixed_, xq_, (int) N, 1, cs_);
         }
         coupled_rec_ = coupled;
+        greedy_pen_rec_ = !coupled && greedy_pen_ok_;
         coupled_j_ = 0;
         ok = record_rest(ra, cs_, err);
         coupled_rec_ = false;
+        greedy_pen_rec_ = false;
     }
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
+    if (ok && greedy_pen_ok_ && !coupled) coupled_draft_ring_push(cring_, kCoupledHistCap, 0, tok_, cs_);
     return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
 }
 
@@ -1648,14 +1725,17 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
                               {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
     copy_from_mapped_multi(in, 2, cs_);
     coupled_rec_ = coupled;
+    greedy_pen_rec_ = !coupled && greedy_pen_ok_;
     coupled_j_ = j;
     g_mp.base = j < kMpGraphs ? j : -1;
     bool ok = record_forward(1, row, cs_, err);
     coupled_rec_ = false;
+    greedy_pen_rec_ = false;
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
+    if (ok && greedy_pen_ok_ && !coupled) coupled_draft_ring_push(cring_, kCoupledHistCap, j, tok_, cs_);
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
 }
 
@@ -1917,6 +1997,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     h_row_[0] = a;
     h_row_[1] = 0;
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
+    if (greedy_pen_ok_ && !cp) {
+        if (!greedy_pen_armed_ && h_cparams_ != nullptr) h_cparams_->penalty_last_n = 0;
+        greedy_pen_armed_ = false;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
 
@@ -2138,11 +2222,17 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         put(t, p + t);
     }
     put(2 * max_t_ - 1, p + a);                                      // output 0's cell
-    // every step's cell, staged at once: the ones launched now and the ones chain_extend may add
-    for (int j = 1; j < max_t_ - 1; ++j) put(max_t_ + j - 1, p + a + j);
+    // Stage only the steps launched now; chain_extend stages any later steps on demand.
+    for (int j = 1; j < n_out; ++j) put(max_t_ + j - 1, p + a + j);
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
     h_row_[0] = a;
     h_row_[1] = 0;
+    if (greedy_pen_ok_) {
+        if (!greedy_pen_armed_ && h_cparams_ != nullptr) h_cparams_->penalty_last_n = 0;
+        greedy_pen_armed_ = false;
+    }
+    chain_p_ = p;
+    chain_a_ = a;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
@@ -2174,6 +2264,17 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
         if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
     const Clock::time_point t0 = Clock::now();
     if (!chain_live_) steps_seen_ = chain_n_;   // an ended chain's outputs are all in chain_tok_ (chain_poll)
+    const int64_t NH = g_->n_head;
+    for (int j = chain_n_; j < n_out; ++j) {
+        const int row = max_t_ + j - 1;
+        const int64_t cell = chain_p_ + chain_a_ + j;
+        h_step_[row * 4 + 0] = (int32_t) cell;
+        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     bool ok = true;
     for (int j = chain_n_; ok && j < n_out; ++j)
         ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;

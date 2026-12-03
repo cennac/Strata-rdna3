@@ -58,6 +58,9 @@ size_t coupled_draft_scratch_bytes(int nv);
 // coupled_hist_len(penalty_last_n, cap).  `mapped_*` are mapped host memory.
 void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
                          int32_t* ring, int cap, void* stream);
+void coupled_draft_penalize(float* logits, int nv, const int32_t* id_to_sub, int id_vocab,
+                            const SamplerParams* params, const int32_t* ring, int cap, int j, void* stream);
+void coupled_draft_ring_push(int32_t* ring, int cap, int j, const int32_t* tok, void* stream);
 // Draft j of the chain from ONE row of `nv` logits (modified in place: the penalties): the target's chain with
 // `*params`, the penalty window ring[cap + j - h, cap + j), Philox counter coupled_draft_counter(step_rec[0]).
 // `sub_to_id` / `id_to_sub` map the draft head's subset to token ids and back (null: the whole vocabulary,

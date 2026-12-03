@@ -140,10 +140,11 @@ public:
     bool read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const;
 
     const WeightRef* find(const std::string& name) const;
-    /// STRATA_HC_Q8: the hyper-connection projections (`blk.*.hc_{attn,ffn}_{down,up}.weight`) the loader SKIPPED
+    /// STRATA_HC_REQ8: the hyper-connection projections (`blk.*.hc_{attn,ffn}_{down,up}.weight`) the loader SKIPPED
     /// are read from the pack, quantized to int8 + one fp32 scale per 32 values, and uploaded to their own device
-    /// allocation (`q8_scale` set).  Returns the bytes uploaded in `bytes`.
-    bool load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err);
+    /// allocation (`q8_scale` set).  When `le >= 0`, only layers `[lb, le)` are loaded (for trimmed layer splits).
+    /// Returns the bytes uploaded in `bytes`.
+    bool load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err, int64_t lb = 0, int64_t le = -1);
     /// The tensor names `load_hc_q8` converts, for the loader's skip set.
     static void hc_q8_names(int64_t n_layers, std::set<std::string>& out);
     const std::map<std::string, WeightRef>& all() const { return table_; }

@@ -185,6 +185,8 @@ public:
     /// Coupled mode with penalties: the history the next draft() chain starts from - what the session holds after the
     /// window's commit (`tail`) and the window's pick at its last accepted row (`next`, the next window's row 0).
     void set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next);
+    /// Opt-in STRATA_MTP_GREEDY_PENALTY=1: stage greedy penalty params & reply tail for the next chain_launch / draft.
+    void set_greedy_penalty(const strata::kernels::SamplerParams& sp, const int32_t* tail, int64_t n_tail, int32_t next);
     void set_ple_session(SessionState* s) { ple_ss_ = s; }
     SessionState* ple_session() const { return ple_ss_ ? ple_ss_ : ss_; }
     std::function<bool(int, float)> chain_rule_;
@@ -294,10 +296,12 @@ private:
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
+    bool setup_greedy_penalty(const MtpDrafter* shared, std::string& err);
     cudaGraphExec_t round_exec_c_[9] = {};
     cudaGraphExec_t step_exec_c_[9] = {};
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
+    bool greedy_pen_ok_ = false, greedy_pen_rec_ = false, greedy_pen_armed_ = false;
     int coupled_j_ = 0;
     strata::kernels::SamplerParams *h_cparams_ = nullptr, *m_cparams_ = nullptr, *cparams_ = nullptr;
     int32_t *h_chist_ = nullptr, *m_chist_ = nullptr, *cring_ = nullptr, *dinv_ = nullptr;
@@ -338,6 +342,8 @@ private:
     cudaEvent_t ev_chain_ = nullptr;
     cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs
     int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0;
+    int64_t chain_p_ = 0;
+    int chain_a_ = 0;
     int32_t chain_tok_[8] = {};
     float chain_prob_[8] = {};
     int64_t n_vocab_ = 0;

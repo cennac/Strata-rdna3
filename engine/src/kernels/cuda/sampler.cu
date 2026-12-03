@@ -1335,11 +1335,27 @@ size_t coupled_draft_scratch_bytes(int nv) {
     return (size_t) coupled_blocks(nv) * (size_t) kSelMax * sizeof(int2);
 }
 
+__global__ void coupled_ring_push_kernel(int32_t* __restrict__ ring, int cap, int j, const int32_t* __restrict__ tok) {
+    if (threadIdx.x == 0) ring[cap + j] = *tok;
+}
+
 void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
                          int32_t* ring, int cap, void* stream) {
     coupled_stage_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(mapped_params, mapped_hist, params, ring, cap,
                                                                gumbel_env() ? 1 : 0);
     coupled_check("coupled_draft_stage");
+}
+
+void coupled_draft_penalize(float* logits, int nv, const int32_t* id_to_sub, int id_vocab,
+                            const SamplerParams* params, const int32_t* ring, int cap, int j, void* stream) {
+    coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), (cudaStream_t) stream>>>(
+        logits, nv, id_to_sub, id_vocab, params, ring, cap, j);
+    coupled_check("coupled_draft_penalize");
+}
+
+void coupled_draft_ring_push(int32_t* ring, int cap, int j, const int32_t* tok, void* stream) {
+    coupled_ring_push_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ring, cap, j, tok);
+    coupled_check("coupled_draft_ring_push");
 }
 
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,

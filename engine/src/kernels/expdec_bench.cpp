@@ -52,15 +52,15 @@ constexpr int kEmbd = 2560, kFf = 640, kTop = 10, kMaxT = 4;
 constexpr int kMaxEntries = kMaxT * kTop;
 
 struct Pair { int gu, d; };
-const Pair kModelPairs[] = { {16, 20}, {17, 20}, {18, 20}, {21, 20}, {22, 20}, {16, 42}, {17, 42}, {18, 42}, {21, 42}, {22, 42} };
+const Pair kModelPairs[] = { {16, 20}, {17, 20}, {18, 20}, {21, 20}, {22, 20}, {23, 20}, {18, 6}, {22, 6}, {23, 6}, {16, 42}, {17, 42}, {18, 42}, {21, 42}, {22, 42}, {23, 42} };
 
 const char* type_name(int t) {
     switch (t) {
         case 16: return "IQ2_XXS"; case 17: return "IQ2_XS"; case 18: return "IQ3_XXS"; case 21: return "IQ3_S";
-        case 22: return "IQ2_S"; case 20: return "IQ4_NL"; case 42: return "Q2_0"; default: return "?";
+        case 22: return "IQ2_S"; case 23: return "IQ4_XS"; case 20: return "IQ4_NL"; case 6: return "Q5_0"; case 42: return "Q2_0"; default: return "?";
     }
 }
-int qk_of(int t) { return t == 20 ? 32 : t == 42 ? 64 : 256; }
+int qk_of(int t) { return (t == 20 || t == 6) ? 32 : t == 42 ? 64 : 256; }
 
 struct Choice {
     std::string name;

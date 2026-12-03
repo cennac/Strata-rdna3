@@ -740,8 +740,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // is what the stall watchdog stops.  Ask the OS for the next window's pages in one go (PrefetchVirtualMemory /
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
+    const bool in_ram = impl_->locked || impl_->faulted;
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch) return;
+        if (impl_->data == nullptr || !g_ple_prefetch || in_ram) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;
@@ -765,10 +766,12 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // each row reads immutable `impl_->data` and writes disjoint `out + i * PLE_HEAD_DIM` via `impl_->decode`, so the
     // decoded floats are bit-for-bit identical to the serial loop while eliminating the ~40 ms single-thread FP8/BF16
     // PLE dequant stall on NVFP4 and non-IQ4_NL tables.
-    const unsigned max_thr = std::thread::hardware_concurrency();
-    const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+    const unsigned n_thr = [&] {
+        if (impl_->data == nullptr || n < 2048) return 1u;
+        static const unsigned max_thr = std::thread::hardware_concurrency();
+        return max_thr > 1 ? std::min(8u, max_thr) : 1u;
+    }();
     if (n_thr > 1u) {
-        const bool in_ram = impl_->locked || impl_->faulted;
         const uint8_t* data = impl_->data;
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
@@ -828,6 +831,30 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             strata::core::progress_beat();
         }
         impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
+        return true;
+    }
+    if (impl_->data != nullptr) {
+        const uint8_t* data = impl_->data;
+        const uint64_t n_rows = impl_->n_rows;
+        const size_t rb = impl_->rb;
+        uint64_t ok = 0;
+        hint(0, std::min(n, kWin));
+        for (size_t w = 0; w < n; w += kWin) {
+            if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
+            const size_t e = std::min(n, w + kWin);
+            for (size_t i = w; i < e; ++i) {
+                const uint32_t row = rows[i];
+                float* dst = out + i * PLE_HEAD_DIM;
+                if (row >= n_rows) {
+                    std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                } else {
+                    impl_->decode(data + (size_t) row * rb, dst);
+                    ++ok;
+                }
+            }
+            strata::core::progress_beat();
+        }
+        impl_->bytes_read += ok * (uint64_t) rb;
         return true;
     }
     hint(0, std::min(n, kWin));

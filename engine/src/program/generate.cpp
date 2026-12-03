@@ -6006,10 +6006,7 @@ int main(int argc, char** argv) {
     // load_hc_q8 below requantizes them to int8 + an fp32 scale per 32 values (~0.56x the bytes), and the freed VRAM
     // goes to the expert cache like any other.  (Upstream's STRATA_HC_Q8 is a different thing: the GGUF's Q8_0 bytes.)
     const bool hc_req8_env = std::getenv("STRATA_HC_REQ8") != nullptr && std::atoi(std::getenv("STRATA_HC_REQ8")) != 0;
-    if (hc_req8_env && multi_gpu)
-        std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
-                             "projections are used\n");
-    const bool hc_q8 = hc_req8_env && !multi_gpu;
+    const bool hc_q8 = hc_req8_env;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
     if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
@@ -6067,11 +6064,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
+    uint64_t hc_q8_bytes = 0;
     if (hc_q8) {
-        uint64_t qb = 0;
-        if (!wt.load_hc_q8(o.pack, qb, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
-        std::fprintf(stderr, "strata generate: STRATA_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, "
-                             "%llu MiB\n", (unsigned long long) (qb >> 20));
+        const int64_t le0 = stage_trim ? split_at[0] : -1;
+        if (!wt.load_hc_q8(o.pack, hc_q8_bytes, err, 0, le0)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "strata generate: STRATA_HC_REQ8: CUDA0 hyper-connection projections as int8 + fp32/32 scales, "
+                             "%llu MiB\n", (unsigned long long) (hc_q8_bytes >> 20));
     }
     std::fprintf(stderr, "strata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
                          "skipped: served natively)\n",
@@ -6095,7 +6093,7 @@ int main(int argc, char** argv) {
     if (multi_gpu && !trim_user_asked && !split_devs.empty() && std::getenv("STRATA_SPILL_OFF") == nullptr &&
         !(std::getenv("STRATA_STAGE_TRIM") != nullptr && std::string(std::getenv("STRATA_STAGE_TRIM")) == "0") && spill_discrete_gpu()) {
         strata::program::split_walk::Model wm;
-        wm.dense_mib = (int64_t) ((pool_bytes + (o.native_dense_gguf.empty() ? 0 : native_dense.weight_bytes())) >> 20);
+        wm.dense_mib = (int64_t) ((pool_bytes + hc_q8_bytes + (o.native_dense_gguf.empty() ? 0 : native_dense.weight_bytes())) >> 20);
         const int ns_w = (int) split_devs.size() + 1;
         wm.session_mib = (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, (g.n_layers + ns_w - 1) / ns_w) >> 20);
         if (const strata::core::WeightRef* wo_w = wt.find("output.weight"); wo_w != nullptr && !o.native_head_gguf.empty())
@@ -6646,6 +6644,7 @@ int main(int argc, char** argv) {
         uint64_t pool_s = pool_bytes;
         if (trim) {
             add_foreign(lb, le, skip_s, false);
+            if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip_s);
             strata::core::NativeDense::set_layer_range((int) lb, (int) le);
             if (!strata::core::WeightTable::pool_bytes(o.pack, pool_s, err, &skip_s)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -6678,6 +6677,15 @@ int main(int argc, char** argv) {
         }
         st.arena = arena_s;
         st.arena_bytes = pool_bytes;
+        if (hc_q8) {
+            uint64_t qb_s = 0;
+            if (!st.wt.load_hc_q8(o.pack, qb_s, err, trim ? lb : 0, trim ? le : -1)) {
+                std::fprintf(stderr, "strata generate: layer split, CUDA%d STRATA_HC_REQ8: %s\n", st.dev, err.c_str());
+                return false;
+            }
+            std::fprintf(stderr, "strata generate: STRATA_HC_REQ8: CUDA%d hyper-connection projections as int8 + fp32/32 scales, "
+                                 "%llu MiB\n", st.dev, (unsigned long long) (qb_s >> 20));
+        }
         if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key)) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
                          err.c_str());
@@ -16866,6 +16874,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> ids;
             int64_t reply0 = 0;            ///< the index in `ids` where its penalty window starts (the last prompt token; 0 with STRATA_PENALTY_PROMPT=1)
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
+            strata::kernels::SamplerParams sp{};   ///< the slot's sampling / penalty parameters (for opt-in STRATA_MTP_GREEDY_PENALTY=1)
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             bool cvec = true;              ///< the control vector setting `ids` were read with
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
@@ -18068,6 +18077,11 @@ int main(int argc, char** argv) {
                     toks = nxt;
                 }
                 const int n_out = sl.active && !sl.rd_on ? pm_drafts : 1;   // (proposals only for a window that drafts)
+                if (sl.active && !sl.rd_on && sl.pen_n > 0) {
+                    const int64_t from = std::min<int64_t>((int64_t) sl.ids.size(),
+                                                           std::max<int64_t>(sl.reply0, (int64_t) sl.ids.size() - sl.pen_n));
+                    slot_mtp[(size_t) blk.b]->set_greedy_penalty(sl.sp, sl.ids.data() + from, (int64_t) sl.ids.size() - from, sl.x);
+                }
                 if (cudaStreamWaitEvent(slot_mtp[(size_t) blk.b]->stream(), pm_copied[(size_t) blk.b], 0) != cudaSuccess ||
                     !slot_mtp[(size_t) blk.b]->chain_launch(blk.n, toks, G.pos[blk.f], blk.keep - 1, nullptr, 0,
                                                             n_out, 0, err)) {
@@ -19581,6 +19595,7 @@ int main(int argc, char** argv) {
                         static const bool rd_pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
                         const bool slot_pen = rd_sp.penalty_last_n > 0 && (rd_sp.penalty_repeat != 1.0f || rd_sp.penalty_freq != 0.0f || rd_sp.penalty_present != 0.0f);
                         sl.pen_n = slot_pen ? std::min(rd_sp.penalty_last_n, kPenaltyWindowCap) : 0;
+                        sl.sp = rd_sp;
                         sl.reply0 = (int64_t) strata::kernels::penalty_window_from((size_t) (n - 1), rd_pen_prompt);
                         if (req_pen_from >= 0 && !rd_pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);
                     }
@@ -22626,7 +22641,6 @@ int main(int argc, char** argv) {
                     x = outp[(size_t) a];
                     p = A.p + a + 1;
                     pcie_auto_step(req_pcie_frac);   // 0.1.44: the measured share in the pipelined loop too (STRATA_PCIE_AUTO_SPLIT=1 on a split)
-                    if (!last && !ajob && !pl_adapt()) return die("an adaptive refill failed");
                     if (on && !last) {
                         ++pl_on;
                         // A lookup's continuation (B) was on the path: the window behind it comes from the same lookup -
@@ -22666,6 +22680,7 @@ int main(int argc, char** argv) {
                             chain_n = std::min(strata::kernels::kVerifyNarrowT - 1, lazy ? B.T : B.T + S_mtp - 1);
                             ++pl_chains;
                             pl_steps += chain_n;
+                            mtp.set_greedy_penalty(req_sp, consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), outp[(size_t) a]);
                             if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
                                 return die(err);
                             chain_kind = 1;
@@ -22699,6 +22714,7 @@ int main(int argc, char** argv) {
                             chain_n = lazy ? std::max(1, S_mtp - 1) : strata::kernels::kVerifyNarrowT - 1;
                             ++pl_chains;
                             pl_steps += chain_n;
+                            mtp.set_greedy_penalty(req_sp, consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), outp[(size_t) a]);
                             if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
                                 return die(err);
                             chain_kind = 2;
@@ -22712,6 +22728,8 @@ int main(int argc, char** argv) {
                             A = nA;
                         }
                     }
+                    // Off the verdict-to-chain critical path: run blocking adaptive refill once chain_launch & commits are queued
+                    if (!last && !ajob && !pl_adapt()) return die("an adaptive refill failed");
                     // --adapt-async: the verdict's tick, once the drafter's chain is launched (off its critical path)
                     if (!last && ajob && !adapt_tick(false)) return die("an adaptive refill failed");
                     if (last) ending = true;
@@ -23783,6 +23801,7 @@ int main(int argc, char** argv) {
                     {   // the penalty window of the slot's decode: the reply, from the last prompt token (the first window fed it), as the solo loop counts it
                         const bool slot_pen = req_sp.penalty_last_n > 0 && (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f || req_sp.penalty_present != 0.0f);
                         sl.pen_n = slot_pen ? std::min(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;
+                        sl.sp = req_sp;
                         sl.reply0 = (int64_t) strata::kernels::penalty_window_from(live.size() > 0 ? live.size() - 1 : 0, pen_prompt);
                         if (req_pen_from >= 0 && !pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);   // a continued request (prompt + what it generated): the reply began earlier
                     }

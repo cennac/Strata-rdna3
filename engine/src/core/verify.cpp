@@ -809,6 +809,7 @@ Verifier::~Verifier() {
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
+    if (slot_hist_h_) cudaFreeHost(slot_hist_h_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
@@ -2674,9 +2675,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // the (now fused) publish in stream order.  The routing bits are route_multi's, the publish bits are
         // doorbell_publish_res's - together exactly what the two separate calls wrote.
         static const bool g_rpub_lab = [] { const char* v = std::getenv("STRATA_LAB_RDNA_ROUTE_PUBLISH"); return v != nullptr && v[0] == '1'; }();
-        const bool rpub_lab = g_rpub_lab && dec_batch && n > 1 && n <= 8 && w_router != nullptr && native_router_enabled() &&
-                              NE == 512 && K == 10 && !ar_on() && !device_plan_ && !remote_opt_ && !always_publish_ &&
-                              !g_doorbell_store && g_route_prior() <= 0.0f && route_resident_cfg().margin <= 0.0f && !rs_on_;
+        const bool rpub_tail_renorm = tail_renorm_env && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr &&
+                                      strata::core::tail_skip_rank() > 0;
+        const bool rpub_base = g_rpub_lab && dec_batch && n > 1 && n <= 8 && w_router != nullptr && native_router_enabled() &&
+                               NE == 512 && K == 10 && !ar_on() && !device_plan_ && !dev_hits && !remote_opt_ &&
+                               !g_doorbell_store && g_route_prior() <= 0.0f && route_resident_cfg().margin <= 0.0f && !rs_on_ &&
+                               !rpub_tail_renorm;
+        const bool rpub_res = rpub_base && !always_publish_;
+        const bool rpub_all = rpub_base && always_publish_;
         bool rpub_done = false;
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
             try {
@@ -2687,7 +2693,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                if (rpub_lab) {
+                if (rpub_all) {
+                    native_router_top10_publish(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, xm, (int64_t) n * N,
+                                                m_x_ + tb * N, m_ids_ + tb * K, m_w_ != nullptr ? m_w_ + tb * K : nullptr,
+                                                m_seq_, cs);
+                    rpub_done = true;
+                } else if (rpub_res) {
                     native_router_top10_publish_res(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, xm,
                                                     hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr,
                                                     (int) g.n_expert, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K,
@@ -5728,6 +5739,7 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     const OnDevice on_hist(device_);
     if (slot_hist_cap_ < need) {
         if (slot_hist_d_ != nullptr) cudaFree(slot_hist_d_);
+        if (slot_hist_h_ != nullptr) { cudaFreeHost(slot_hist_h_); slot_hist_h_ = nullptr; }
         slot_hist_d_ = nullptr;
         if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) { err = "verify batch: the penalty-history allocation failed"; return -1; }
         slot_hist_cap_ = need;
@@ -5749,6 +5761,64 @@ bool Verifier::sample_rows(int S, std::string& err) {
     err = "verify batch: sample_rows is the CUDA / HIP path";
     return false;
 #else
+    constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
+    bool any_pen = false, uniform_hlen = true;
+    int common_hlen = 0;
+    bool any_draw = false;
+    for (int t = 0; t < S; ++t) {
+        const strata::kernels::SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
+        const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        const bool bias = sp.logit_bias != nullptr;
+        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) continue;
+        any_draw = true;
+        if (pen) {
+            const int h = std::min(sp.penalty_last_n, kSlotHistMax);
+            if (!any_pen) { any_pen = true; common_hlen = h; }
+            else if (h != common_hlen) uniform_hlen = false;
+        }
+    }
+    if (!any_draw) return true;
+    if (any_pen && uniform_hlen) {
+        const OnDevice on_hist(device_);
+        const size_t need = (size_t) S * (size_t) common_hlen;
+        if (slot_hist_cap_ < need || slot_hist_h_ == nullptr) {
+            if (slot_hist_d_ != nullptr) { cudaFree(slot_hist_d_); slot_hist_d_ = nullptr; }
+            if (slot_hist_h_ != nullptr) { cudaFreeHost(slot_hist_h_); slot_hist_h_ = nullptr; }
+            slot_hist_cap_ = 0;
+            if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess ||
+                cudaHostAlloc((void**) &slot_hist_h_, need * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                err = "verify batch: the penalty-history allocation failed";
+                return false;
+            }
+            slot_hist_cap_ = need;
+        }
+        std::vector<const int32_t*> tails(slots_.size(), nullptr);
+        std::vector<int64_t> n_tails(slots_.size(), 0);
+        for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) {
+            tails[b] = slot_tail_[b].data();
+            n_tails[b] = (int64_t) slot_tail_[b].size();
+        }
+        std::fill_n(slot_hist_h_, need, -1);
+        strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), common_hlen, slot_hist_h_);
+        if (cudaMemcpyAsync(slot_hist_d_, slot_hist_h_, need * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "verify batch: the penalty-history copy failed";
+            return false;
+        }
+        ensure_full_logits(S, false);
+        for (int t = 0; t < S; ++t) {
+            strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+            const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+            const bool bias = sp.logit_bias != nullptr;
+            if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) continue;
+            sp.counter = (uint64_t) last_pos_b_[t];
+            const int32_t* hist = pen ? (slot_hist_d_ + (size_t) t * (size_t) common_hlen) : nullptr;
+            const int hlen = pen ? common_hlen : 0;
+            if (!pen) sp.penalty_last_n = 0;
+            strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
+        }
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+        return true;
+    }
     bool any = false;
     std::vector<int32_t> hrows;
     for (int t = 0; t < S; ++t) {
