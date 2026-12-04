@@ -825,6 +825,18 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         q50_512_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
+    static const bool q50_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_Q50_256") == nullptr;
+    static const int q50_256_min = [] { const char* e = std::getenv("STRATA_Q50_256_MIN"); return e ? std::atoi(e) : 2; }();
+    if (q50_256 && f.d_type == 6 && nt >= q50_256_min && f.tail_off == 0 &&
+        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        q50_256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+    static const bool q20_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_Q20_256") == nullptr;
+    if (q20_256 && f.d_type == 42 && nt >= 1 && f.tail_off == 0) {
+        q20_256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     if (cpu_avx2_ok() && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
         if (Arithmetic == NativeArithmetic::Default || mt_min <= 1) {
             iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);

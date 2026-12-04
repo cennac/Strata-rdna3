@@ -56,6 +56,14 @@ void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* c
 void iq4nl256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                           float* const* out, int r0, int r1);
 
+/// Multi-token AVX2 Q5_0 (type 6) down rows against Q8_0 activations; bit-identical to avx2::dot_q5_0_q8_0.
+void q50_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
+                       float* const* out, int r0, int r1);
+
+/// Multi-token AVX2 Q2_0 (type 42) down rows against Q8_0 activations; bit-identical to dot_q2_0_q8_0_generic.
+void q20_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
+                       float* const* out, int r0, int r1);
+
 // Singleton-equivalent IQ4_NL down rows; caller checks the linked ggml AVX2/FMA path.
 void iq4nl_reference_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq,
                           int nt, float* const* out, int r0, int r1);

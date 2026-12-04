@@ -148,19 +148,43 @@ static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Bl
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
 __device__ __forceinline__ float warp_sum(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_MMVQ_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
+    x += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false));
+    x += STRATA_MMVQ_DPP(x, 0x168);
+    x += STRATA_MMVQ_DPP(x, 0x164);
+    x += STRATA_MMVQ_DPP(x, 0x162);
+    x += STRATA_MMVQ_DPP(x, 0x161);
+#undef STRATA_MMVQ_DPP
+    return x;
+#else
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
     }
     return x;
+#endif
 }
 
 __device__ __forceinline__ float warp_max(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_MMVQ_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false)));
+    x = fmaxf(x, STRATA_MMVQ_DPP(x, 0x168));
+    x = fmaxf(x, STRATA_MMVQ_DPP(x, 0x164));
+    x = fmaxf(x, STRATA_MMVQ_DPP(x, 0x162));
+    x = fmaxf(x, STRATA_MMVQ_DPP(x, 0x161));
+#undef STRATA_MMVQ_DPP
+    return x;
+#else
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));
     }
     return x;
+#endif
 }
 
 __launch_bounds__(QUANT_THREADS, 1)
@@ -2548,8 +2572,13 @@ bool rdna_exact_dispatch(const void* weights, const void* x, float* y, int n_in,
 template<typename F>
 bool rdna_small_mmvq(const void* weights, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
     // Limit the first port to measured dense shapes. Wide windows and altered
-    // summation layouts retain upstream dispatch; small one-warp rows differ.
-    if (!rdna_wave_on() || !g_multi_exact || s26_tsum_on() || n_in < 2048 || n_in > 2560 || n_out < 1024) return false;
+    // summation layouts retain upstream dispatch; small one-warp rows differ at ncols==1.
+    static const bool wide = [] { const char* v = std::getenv("STRATA_LAB_RDNA_MMVQ_WIDE"); return v == nullptr || v[0] != '0'; }();
+    if (!rdna_wave_on() || !g_multi_exact || s26_tsum_on() || n_out < 1024) return false;
+    const bool in_ok = wide
+        ? (n_in >= 1024 && n_in <= 4096 && (n_in >= 2048 || ncols >= 2))
+        : (n_in >= 2048 && n_in <= 2560);
+    if (!in_ok) return false;
     return rdna_exact_dispatch<F>(weights, x, y, n_in, n_out, ncols, stream);
 }
 bool rdna_q5_head_on() {

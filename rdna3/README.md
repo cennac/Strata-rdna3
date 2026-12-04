@@ -1,4 +1,10 @@
-# rdna3 — dev/0.2.22 (upstream v0.2.22, Qwen engine 0.1.69)
+# rdna3
+
+The v0.2.24 development branch uses engine 0.1.72. Its paired IQ3_S and IQ4_XS
+results, build targets, and benchmark settings are in the
+[v0.2.24 benchmark record](benchmarks/2026-12-04-v0224-summary.md).
+
+## Earlier development records
 
 `STRATA_PIPE_ADAPT_EVERY=first` is an experimental option for the first code burst after loading. On this rig it raised the first two-request burst by 15.70% across three pairs, with a +0.02% paired change on the later code burst. See the [first-burst benchmark](benchmarks/2026-11-26-v0222-first-batch.md).
 

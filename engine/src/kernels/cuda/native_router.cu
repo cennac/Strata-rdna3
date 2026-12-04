@@ -32,14 +32,38 @@ namespace strata::kernels {
 namespace {
 std::atomic<bool> enabled{false};
 __device__ __forceinline__ float warp_sum(float value) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_RT_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
+    value += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(value), 0x76543210, 0xfedcba98, false, false));
+    value += STRATA_RT_DPP(value, 0x168);
+    value += STRATA_RT_DPP(value, 0x164);
+    value += STRATA_RT_DPP(value, 0x162);
+    value += STRATA_RT_DPP(value, 0x161);
+#undef STRATA_RT_DPP
+    return value;
+#else
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) value += __shfl_xor_sync(0xffffffffu, value, mask, 32);
     return value;
+#endif
 }
 __device__ __forceinline__ float warp_max(float value) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_RT_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
+    value = fmaxf(value, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(value), 0x76543210, 0xfedcba98, false, false)));
+    value = fmaxf(value, STRATA_RT_DPP(value, 0x168));
+    value = fmaxf(value, STRATA_RT_DPP(value, 0x164));
+    value = fmaxf(value, STRATA_RT_DPP(value, 0x162));
+    value = fmaxf(value, STRATA_RT_DPP(value, 0x161));
+#undef STRATA_RT_DPP
+    return value;
+#else
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
     return value;
+#endif
 }
 __launch_bounds__(256, 1)
 __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,

@@ -78,7 +78,11 @@ __device__ __forceinline__ int dot2(int w0, int w1, const int* q, int acc) {
     return dot4_s8(w1, q[1], acc);
 }
 
-template <int NC, int UNR = (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
+// UNR is the superblocks per loop iteration: 1 column 5, 2 columns 4, 3-4 columns 3, more 2.  The 2-column kernels get 4
+// rather than 5: at 5 the compiler serializes their weight loads (one wait per load, half the VGPRs) and they read
+// only half to two thirds of the bandwidth (rdna_dense_bench: Q6_K 2560 x 10240 with 2 columns takes 41-63 us at 5,
+// 28 at 4).
+template <int NC, int UNR = (NC <= 1 ? 5 : NC == 2 ? 4 : NC <= 4 ? 3 : 2)>
 __global__ void __launch_bounds__(256) rdna_q6k_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
                                                        float* __restrict__ y, int n_in, int n_out,
                                                        const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {
@@ -157,7 +161,7 @@ template <> struct KFmt<13> { static constexpr int B = 176; };
 template <> struct KFmt<23> { static constexpr int B = 136; };
 template <> struct KFmt<21> { static constexpr int B = 110; };
 
-template <int FMT, int NC, int UNR = (FMT == 21 ? 2 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2))>
+template <int FMT, int NC, int UNR = (FMT == 21 ? 2 : (NC <= 1 ? 5 : NC == 2 ? 4 : NC <= 4 ? 3 : 2))>
 __global__ void __launch_bounds__(256) rdna_kq_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
                                                       float* __restrict__ y, int n_in, int n_out,
                                                       const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {

@@ -571,6 +571,38 @@ void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* c
     iq4nl256_down_rows_v(vnni_on() ? kIq256Vnni : 0, w, row_bytes, n, hq, nt, out, r0, r1);
 }
 
+void q50_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
+                       int r0, int r1) {
+    const block_q8_0* y[8];
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
+        for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
+#if STRATA_AVXVNNI
+        if (vnni_on()) {
+            vnni::q50_nt(w, row_bytes, n, y, k, out + t0, r0, r1);
+            continue;
+        }
+#endif
+        plain::q50_nt(w, row_bytes, n, y, k, out + t0, r0, r1);
+    }
+}
+
+void q20_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
+                       int r0, int r1) {
+    const block_q8_0* y[8];
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
+        for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
+#if STRATA_AVXVNNI
+        if (vnni_on()) {
+            vnni::q20_nt(w, row_bytes, n, y, k, out + t0, r0, r1);
+            continue;
+        }
+#endif
+        plain::q20_nt(w, row_bytes, n, y, k, out + t0, r0, r1);
+    }
+}
+
 
 // Singleton-equivalent down accumulation; legacy/VNNI kernels above keep their order.
 namespace {

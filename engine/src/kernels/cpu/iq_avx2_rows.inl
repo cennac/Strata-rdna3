@@ -655,5 +655,132 @@ STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const bl
     }
 }
 
+// ---- Q5_0 (type 6): 32-value blocks of 22 bytes (f16 d + qh[4] + qs[16]) against Q8_0 activations.
+// Decodes nibbles, fifth bits, |w|, and f16 d once per block across all NT tokens; matches avx2::dot_q5_0_q8_0
+// bit for bit (same signed/abs dot4u lanes, same per-block fma, same ggml_hsum8).
+template <int NT> STRATA_ROWS_FN
+void q50_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
+              int r0, int r1) {
+    const __m128i m4b = _mm_set1_epi8(0x0f);
+    const __m256i shuf_mask = _mm256_set_epi64x(
+        0x0303030303030303LL, 0x0202020202020202LL,
+        0x0101010101010101LL, 0x0000000000000000LL);
+    const __m256i bit_mask = _mm256_set1_epi64x(0x7fbfdfeff7fbfdfeLL);
+    const __m256i all1 = _mm256_set1_epi64x(-1);
+    const __m256i mask_f0 = _mm256_set1_epi8((char) 0xf0);
+    const int nb = n / QK5_0;
+    const int pf = prefetch_distance();
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * row_bytes;
+        __m256 accf[NT];
+        for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+        for (int ib = 0; ib < nb; ++ib) {
+            const uint8_t* blk = row + (size_t) ib * sizeof(block_q5_0);
+            rows_ahead(blk, pf);
+            const __m128i bits = _mm_loadu_si128((const __m128i*) (blk + 6));
+            const __m256i nib = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_and_si128(bits, m4b)),
+                _mm_and_si128(_mm_srli_epi16(bits, 4), m4b), 1);
+            const __m256i b = _mm256_or_si256(
+                _mm256_shuffle_epi8(_mm256_set1_epi32((int) u32(blk + 2)), shuf_mask), bit_mask);
+            const __m256i bxhi = _mm256_andnot_si256(_mm256_cmpeq_epi8(b, all1), mask_f0);
+            const __m256i q5 = _mm256_or_si256(nib, bxhi);
+            const __m256i aq = _mm256_sign_epi8(q5, q5);
+            const float dx = h2f(u16(blk));
+            for (int t = 0; t < NT; ++t) {
+                const block_q8_0& by = y[t][ib];
+                const __m256i q8 = _mm256_loadu_si256((const __m256i*) by.qs);
+                const __m256i p = dot4u(aq, _mm256_sign_epi8(q8, q5));
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * h2f(by.d)), _mm256_cvtepi32_ps(p), accf[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) out[t][r] = ggml_hsum8(accf[t]);
+    }
+}
+
+STRATA_ROWS_FN void q50_nt(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, int nt,
+                           float* const* out, int r0, int r1) {
+    switch (nt) {
+        case 1: q50_rows<1>(w, row_bytes, n, y, out, r0, r1); break;
+        case 2: q50_rows<2>(w, row_bytes, n, y, out, r0, r1); break;
+        case 3: q50_rows<3>(w, row_bytes, n, y, out, r0, r1); break;
+        case 4: q50_rows<4>(w, row_bytes, n, y, out, r0, r1); break;
+        case 5: q50_rows<5>(w, row_bytes, n, y, out, r0, r1); break;
+        case 6: q50_rows<6>(w, row_bytes, n, y, out, r0, r1); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 4) {
+            const int k = nt - t0 < 4 ? nt - t0 : 4;
+            q50_nt(w, row_bytes, n, y + t0, k, out + t0, r0, r1);
+        }
+    }
+}
+
+// ---- Q2_0 (type 42): 64-value blocks of 18 bytes (f16 d + qs[16]) against two 32-value Q8_0 blocks.
+// Replaces the scalar dot_q2_0_q8_0_generic fallback on AVX2 CPUs: unpacks all 64 2-bit codes once per block
+// for all NT tokens and keeps exact per-half integer sums and the exact scalar float reduction order.
+template <int NT> STRATA_ROWS_FN
+void q20_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
+              int r0, int r1) {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i one8 = _mm256_set1_epi8(1);
+    const __m256i one16 = _mm256_set1_epi16(1);
+    const int nb = n / QK2_0;
+    const int pf = prefetch_distance();
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * row_bytes;
+        float sumf[NT];
+        for (int t = 0; t < NT; ++t) sumf[t] = 0.f;
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* blk = row + (size_t) i * sizeof(block_q2_0);
+            rows_ahead(blk, pf);
+            const float dx = h2f(u16(blk));
+            const __m128i q16 = _mm_loadu_si128((const __m128i*) (blk + 2));
+            const __m256i q = _mm256_permute4x64_epi64(_mm256_castsi128_si256(q16), 0x50);
+            const __m256i c0 = _mm256_and_si256(q, m3);
+            const __m256i c1 = _mm256_and_si256(_mm256_srli_epi16(q, 2), m3);
+            const __m256i c2 = _mm256_and_si256(_mm256_srli_epi16(q, 4), m3);
+            const __m256i c3 = _mm256_and_si256(_mm256_srli_epi32(q, 6), m3);
+            const __m256i t01 = _mm256_unpacklo_epi8(c0, c1);
+            const __m256i t23 = _mm256_unpacklo_epi8(c2, c3);
+            const __m256i k0 = _mm256_unpacklo_epi16(t01, t23);
+            const __m256i k1 = _mm256_unpackhi_epi16(t01, t23);
+            const __m256i kb0 = _mm256_permute2x128_si256(k0, k1, 0x20);
+            const __m256i kb1 = _mm256_permute2x128_si256(k0, k1, 0x31);
+            for (int t = 0; t < NT; ++t) {
+                const block_q8_0& b0 = y[t][i * 2];
+                const block_q8_0& b1 = y[t][i * 2 + 1];
+                const __m256i y0 = _mm256_loadu_si256((const __m256i*) b0.qs);
+                const __m256i y1 = _mm256_loadu_si256((const __m256i*) b1.qs);
+                const __m256i d0 = _mm256_sub_epi16(_mm256_maddubs_epi16(kb0, y0), _mm256_maddubs_epi16(one8, y0));
+                const __m256i d1 = _mm256_sub_epi16(_mm256_maddubs_epi16(kb1, y1), _mm256_maddubs_epi16(one8, y1));
+                const __m256i s0 = _mm256_madd_epi16(d0, one16);
+                const __m256i s1 = _mm256_madd_epi16(d1, one16);
+                const __m256i h1 = _mm256_hadd_epi32(s0, s1);
+                const __m128i h2 = _mm_add_epi32(_mm256_castsi256_si128(h1), _mm256_extracti128_si256(h1, 1));
+                const __m128i h3 = _mm_hadd_epi32(h2, h2);
+                const float sumi = h2f(b0.d) * (float) _mm_cvtsi128_si32(h3)
+                                 + h2f(b1.d) * (float) _mm_extract_epi32(h3, 1);
+                sumf[t] += dx * sumi;
+            }
+        }
+        for (int t = 0; t < NT; ++t) out[t][r] = sumf[t];
+    }
+}
+
+STRATA_ROWS_FN void q20_nt(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, int nt,
+                           float* const* out, int r0, int r1) {
+    switch (nt) {
+        case 1: q20_rows<1>(w, row_bytes, n, y, out, r0, r1); break;
+        case 2: q20_rows<2>(w, row_bytes, n, y, out, r0, r1); break;
+        case 3: q20_rows<3>(w, row_bytes, n, y, out, r0, r1); break;
+        case 4: q20_rows<4>(w, row_bytes, n, y, out, r0, r1); break;
+        case 5: q20_rows<5>(w, row_bytes, n, y, out, r0, r1); break;
+        case 6: q20_rows<6>(w, row_bytes, n, y, out, r0, r1); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 4) {
+            const int k = nt - t0 < 4 ? nt - t0 : 4;
+            q20_nt(w, row_bytes, n, y + t0, k, out + t0, r0, r1);
+        }
+    }
+}
+
 #undef STRATA_ROWS_VNNI
 #undef STRATA_ROWS_FN

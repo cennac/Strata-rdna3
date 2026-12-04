@@ -19,7 +19,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(1911); std::normal_distribution<float> normal(0, 1);
     for (int type : {2, 6, 8, 20, 13}) for (auto shape : (type == 13
         ? std::vector<std::pair<int,int>>{{2560,65537}, {2560,248320}, {2560,6144}, {6144,1024}, {1024,256}}
-        : std::vector<std::pair<int,int>>{{2048,1024}, {2560,2049}, {2560,6144}, {6144,1024}, {1024,256}})) {
+        : std::vector<std::pair<int,int>>{{1024,2560}, {2048,1024}, {2560,2049}, {2560,6144}, {4096,2560}, {6144,1024}, {1024,256}})) {
         const int ni = shape.first, no = shape.second, block = type == 13 ? 176 : type == 8 ? 34 : type == 6 ? 22 : 18;
         const int div = type == 13 ? 256 : 32;
         std::vector<uint8_t> weights(size_t(ni / div) * no * block);
@@ -47,14 +47,15 @@ int main(int argc, char** argv) {
             bool zero = true; if (nc == 16) for (int i = 15 * no; i < 16 * no; ++i) zero = zero && out[1][i] == 0.f;
             const bool ok = finite && same && zero; bad += !ok; ++cases;
             std::printf("type=%d in=%d out=%d cols=%d bitwise=%d finite=%d zero=%d passed=%d\n", type, ni, no, nc, same, finite, zero, ok);
-            if (ni == 2560 && ((type != 13 && no == 6144) || (type == 13 && no == 248320)) && (nc == 1 || nc == 4)) {
+            if (((ni == 2560 && ((type != 13 && no == 6144) || (type == 13 && no == 248320))) ||
+                 ((ni == 1024 || ni == 4096) && no == 2560 && (type == 8 || type == 20))) && (nc == 1 || nc == 4 || nc == 8)) {
                 for (int alt = 0; alt < 2; ++alt) {
                     K::native_mmvq_rdna_probe_mode(alt); cudaEvent_t a, b; check(cudaEventCreate(&a)); check(cudaEventCreate(&b));
                     for (int i = 0; i < 10; ++i) K::native_mmvq(type, dw, dq, dy, ni, no, nc, stream);
                     check(cudaEventRecord(a, stream));
                     for (int i = 0; i < 100; ++i) K::native_mmvq(type, dw, dq, dy, ni, no, nc, stream);
                     check(cudaEventRecord(b, stream)); check(cudaEventSynchronize(b)); float ms; check(cudaEventElapsedTime(&ms, a, b));
-                    std::printf("BENCH type=%d cols=%d alt=%d us=%.4f\n", type, nc, alt, ms * 10); check(cudaEventDestroy(a)); check(cudaEventDestroy(b));
+                    std::printf("BENCH type=%d in=%d out=%d cols=%d alt=%d us=%.4f\n", type, ni, no, nc, alt, ms * 10); check(cudaEventDestroy(a)); check(cudaEventDestroy(b));
                 }
                 K::native_mmvq_rdna_probe_mode(1); cudaGraph_t g; cudaGraphExec_t exec;
                 check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal)); K::native_mmvq(type, dw, dq, dy, ni, no, nc, stream);
