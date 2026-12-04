@@ -17,9 +17,11 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -32,7 +34,17 @@ namespace strata::core {
 void set_peer_portable(bool on);
 bool peer_portable();
 
-class PeerTransport;
+/// the entries one layer of a window can route (a window's rows x top-10): every array of the autonomous plan holds all of them
+inline constexpr int kPeerPlanCap = strata::kernels::kWindowMaxT * 10;
+struct PeerPlanDevice {
+    unsigned long long ptr[kPeerPlanCap];
+    int32_t start[kPeerPlanCap + 1];
+    int32_t count[4];
+    int32_t dst[kPeerPlanCap];
+    int32_t tok[kPeerPlanCap];
+    int32_t out_row[kPeerPlanCap];
+};
+
 class PeerExperts {
 public:
     PeerExperts() = default;
@@ -64,7 +76,7 @@ public:
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
     /// out[entry] with a scatter kernel (no D2H copy + host memcpy in finish); STRATA_PEER_DIRECT=0: the old way.
     bool launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
-                std::string& err, float* out = nullptr, const float* device_x = nullptr, float* device_out = nullptr);
+                std::string& err, float* out = nullptr, uint32_t want_flag = 0);
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
@@ -73,24 +85,40 @@ public:
     /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.
     bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err);
     void apply_pending(bool wait);
+    /// STRATA_ADAPT_OVERLAP=1 with a peer: adapt() then issues its copies in layer order and raises `*landed` to each
+    /// layer as that layer's copies land (host functions on the refill stream), marking `(*has)[layer]` and `*last`
+    /// first; the verify window holds such a layer's plan back until then (AdaptGate).  Call once after open().
+    /// `copy_signal`: the landing is told by a stream-ordered D2H copy of the layer number into a pinned int instead
+    /// (no callback thread to schedule beside the pool's spinning workers); that int is returned, null when host
+    /// functions are used.
+    volatile int32_t* set_overlap_gate(std::atomic<int32_t>* landed, std::vector<uint8_t>* has, int32_t* last,
+                                       bool copy_signal);
+    /// The pending swaps enter the residency table now, their copies still landing (the gate protects every read);
+    /// apply_pending(true) after the window still waits for them and clears the list.
+    void flip_pending();
+    bool has_pending() const { return !pending_.empty(); }
 
     int64_t resident() const { return resident_; }
     /// the last launch writes its rows into the host rows itself (the caller must not touch them)
     bool launched_direct() const { return launched_direct_; }
+    /// whether a launch given host rows writes them itself (STRATA_PEER_DIRECT, default on): then the caller need not
+    /// zero a peer row at all, whether the launch has happened yet or not
+    static bool direct_mode();
+    void set_target_flag(volatile uint32_t* h_flag);
+    bool signaled_target_flag() const { return signaled_target_flag_; }
+    bool bind_verifier_buffers(int par, volatile uint32_t* h_seq, volatile uint32_t* h_flag,
+                               const float* h_x, const int32_t* h_ids, float* h_ymiss);
+    bool launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G = 1);    bool autonomous() const { return autonomous_; }
+    void set_autonomous(bool on) { autonomous_ = on; }
     double gib() const { return cache_.gib(); }
     int64_t entries() const { return entries_; }      ///< routed entries the peer computed
     int64_t experts() const { return experts_; }      ///< distinct (layer, expert) the peer computed
     int64_t swaps() const { return swaps_; }
-    void report_transport();
     double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
+    double ms_launch = 0;                             ///< host time spent in launch() (grouping, copies, kernel launches)
+    int64_t launches = 0;                             ///< layer launches that gave the peer at least one row
 
 private:
-    // Diagnostic only: events on the helper stream, never enabled by default.
-    bool profile_on_ = false;
-    cudaEvent_t profile_ev_[5] = {};
-    double profile_ms_[4] = {};
-    int64_t profile_calls_ = 0;
-    PeerTransport* transport_ = nullptr;
     int device_ = -1;
     bool p2p_ = false;
     int64_t n_layers_ = 0, n_expert_ = 0;
@@ -98,6 +126,13 @@ private:
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
+    struct Tick { std::atomic<int32_t>* counter; int32_t layer; };
+    std::atomic<int32_t>* gate_landed_ = nullptr;        ///< set_overlap_gate: the counter, per-layer marks and the last layer
+    std::vector<uint8_t>* gate_has_ = nullptr;
+    int32_t* gate_last_ = nullptr;
+    std::vector<Tick> ticks_;                            ///< one per layer (stable storage for the host functions)
+    int32_t* d_gate_vals_ = nullptr;                     ///< device [n_layers]: the layer numbers, the source of the signal copies
+    volatile int32_t* h_gate_ = nullptr;                 ///< pinned int those copies write (null: host functions)
     int64_t resident_ = 0, entries_ = 0, experts_ = 0, swaps_ = 0;
     cudaStream_t stream_ = nullptr, refill_ = nullptr;
     cudaEvent_t refill_ev_ = nullptr;
@@ -106,9 +141,32 @@ private:
     void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count
     uint8_t* d_q8_ = nullptr;
     void* d_scratch_ = nullptr;
+    const float* d_sx_ = nullptr;                     // APR: device sign vectors (x: H, h: FF); nullptr = identity
+    const float* d_sh_ = nullptr;
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
+    volatile uint32_t* h_done_seq_ = nullptr;
+    uint32_t* d_done_seq_ = nullptr;
+    int* d_blocks_finished_ = nullptr;
+    volatile uint32_t* h_target_flag_ = nullptr;
+    uint32_t* d_target_flag_ = nullptr;
+    bool signaled_target_flag_ = false;
+    uint32_t seq_ = 0;
+    bool autonomous_ = false;
+    uint32_t* d_seq_[2] = {nullptr, nullptr};
+    uint32_t* d_target_flag_p_[2] = {nullptr, nullptr};
+    const float* d_m_x_[2] = {nullptr, nullptr};
+    const int32_t* d_m_ids_[2] = {nullptr, nullptr};
+    float* d_m_ymiss_[2] = {nullptr, nullptr};
+    int32_t* d_res_peer_ = nullptr;
+    unsigned long long* d_slot_off_peer_ = nullptr;
+    PeerPlanDevice* d_plans_ = nullptr;
+    int* d_blocks_finished_arr_ = nullptr;
+    int32_t* h_res_pin_ = nullptr;        ///< pinned copy of res_ the device table is uploaded from (a copy from pageable memory is not ordered)
+    cudaEvent_t res_ev_ = nullptr;        ///< recorded on refill_ after that upload; stream_ waits on it before a window's plan kernels
+    bool res_ev_pending_ = false;
+    void upload_device_table();           ///< res_ -> d_res_peer_ on refill_, then res_ev_
 };
 
 }  // namespace strata::core
