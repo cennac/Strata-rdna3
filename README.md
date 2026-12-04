@@ -27,7 +27,7 @@
 
 ## RDNA3 fork
 
-This fork's `main` branch uses Strata v0.2.24 with engine 0.1.72. The measured dual RX 7900 XTX setup recommends Qwen3.8-Flash-Next IQ3_S for daily use. See the [RDNA3 notes](rdna3/README.md) and [v0.2.24 benchmark and build instructions](rdna3/benchmarks/2026-12-04-v0224-summary.md).
+This fork's `main` branch uses Strata v0.2.25 with engine 0.1.73. The measured dual RX 7900 XTX setup recommends Qwen3.8-Flash-Next IQ3_S for daily use. See the [RDNA3 notes](rdna3/README.md) and [v0.2.25 benchmark and build instructions](rdna3/benchmarks/2026-12-04-v0225-iq3s.md).
 
 The legacy 0.1.43 baseline is available at [v0.1.43-rdna3.1](https://github.com/cennac/Strata-rdna3/tree/v0.1.43-rdna3.1). The install section below describes releases from upstream Strata.
 
