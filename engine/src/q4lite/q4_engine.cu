@@ -204,9 +204,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #if defined(STRATA_USE_HIP)
     // HIP graphs cost more than they save on RDNA4 (R9700, Compact: 46 tok/s with, 68 without): off there unless STRATA_Q4_GRAPH=1.
     // RDNA3 (gfx11): the speculative window only starts through a graph, so without the graphs the MTP sidecar is loaded
-    // and never used (every request decodes one token at a time).  On an RX 7900 XTX that loss is far larger than the
-    // graph cost, so there the graphs are on unless STRATA_Q4_GRAPH=0, as in the CUDA build.  The measurements are in the
-    // fork's rdna3/benchmarks records (Qwen4-35B-A3B).
+    // and never used (every request decodes one token at a time).  On an RX 7900 XTX the graphs are a gain by themselves
+    // too (about 6% without the draft layer), so there they are on unless STRATA_Q4_GRAPH=0, as in the CUDA build.  The
+    // measurements are in the fork's rdna3/benchmarks records (Qwen4-35B-A3B).
     const char* graph_env = std::getenv("STRATA_Q4_GRAPH");
     I.graphs = gfx11 ? (graph_env == nullptr || graph_env[0] != '0') : (graph_env != nullptr && graph_env[0] == '1');
 #else

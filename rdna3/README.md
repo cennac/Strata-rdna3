@@ -18,7 +18,11 @@ through a graph, so the released AMD binary never uses the draft layer. The
 fork turns the graphs on by default on gfx11 (`STRATA_Q4_GRAPH=0` turns them
 off). On one RX 7900 XTX, Balanced tier, the same interleaved window gives
 73.10 → 108.05 tok/s (Chinese, one request) and 72.85 → 124.20 (code), with
-greedy outputs identical to the release binary. Build with
+greedy outputs identical to the release binary. Most of that is the draft
+layer; by themselves the graphs are worth about 6% on this card. Setting
+`STRATA_Q4_GRAPH=1` on the released binary also starts the draft layer, but
+measured about 10% behind a source build with the same variable (the engine
+sources are identical; the difference is in the build). Build with
 `cmake -S engine/src/q4lite -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH=gfx1100`; the
 [Qwen4 record](benchmarks/2026-12-05-qwen4-35b-a3b.md) has the measurements
 and the run configuration.
