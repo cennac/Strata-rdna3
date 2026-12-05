@@ -5,6 +5,12 @@ profile on the measured dual RX 7900 XTX rig. The migration, the three-pair
 interleaved comparisons against v0.2.24 and v0.2.25 and the stage profile are
 recorded in the [v0.2.27 benchmark](benchmarks/2026-12-05-v0227-iq3s.md).
 
+The home page numbers of both v0.2.27 builds come from running the public
+[template](dual-xxs.template.json) as written: 12 CPU expert workers and
+`STRATA_AUX_CPUS=auto`, no CPU list. The rig's own serving configuration
+(8 workers, auxiliary threads pinned to two CPUs) was measured against the
+template in the same window; the comparison is in the same record.
+
 The previous main version, v0.2.25, uses engine 0.1.73. The migration and
 first-batch expert refresh experiment are recorded in the
 [v0.2.25 benchmark](benchmarks/2026-12-04-v0225-iq3s.md).

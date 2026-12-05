@@ -182,12 +182,12 @@
   "max_active_requests": 2,
   "deployment": {
     "framework": "Strata",
-    "version": "0.2.23-rdna3.2",
-    "engine_version": "0.1.70",
-    "optimization": "RDNA3 multi-GPU HC_REQ8 + GR_FUSED + pipelined route publish + RDNA MMVQ/KQ + combine CPU + GU_SWIGLU + PR #7353/Q5_0 DPP + POOL_DEP + fixed-zero PCIe graph",
-    "revision": "v0223-b543-rdna3-unified",
+    "version": "0.2.27-rdna3.1",
+    "engine_version": "0.1.74.2",
+    "optimization": "RDNA3 multi-GPU HC_REQ8 + GR_FUSED + pipelined route publish + RDNA MMVQ/KQ + combine CPU + GU_SWIGLU + PR #7353/Q5_0 DPP + gfx1100 DPP reductions and zero-LDS MMVQ + AVX2 multi-token CPU experts + POOL_DEP + fixed-zero PCIe graph",
+    "revision": "v0227-rdna3-b549",
     "weights_variant": "GSQ-RCO IQ3_XXS",
-    "upstream_version": "0.2.23",
-    "rdna3_revision": 2
+    "upstream_version": "0.2.27",
+    "rdna3_revision": 1
   }
 }
