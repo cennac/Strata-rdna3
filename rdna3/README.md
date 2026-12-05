@@ -1,16 +1,16 @@
 # rdna3
 
 The v0.2.27 development branch uses engine 0.1.74.2. The IQ3_S migration, the
-three-pair interleaved gate against v0.2.24 and the stage profile are recorded
-in the [v0.2.27 benchmark](benchmarks/2026-12-05-v0227-iq3s.md).
+three-pair interleaved comparisons against v0.2.24 and v0.2.25 and the stage
+profile are recorded in the [v0.2.27 benchmark](benchmarks/2026-12-05-v0227-iq3s.md).
 
-The v0.2.25 development branch uses engine 0.1.73. The IQ3_S migration and
-first-batch expert refresh experiment are recorded in the
+The v0.2.25 main branch uses engine 0.1.73. IQ3_S is the recommended daily
+profile on the measured dual RX 7900 XTX rig. The migration and first-batch
+expert refresh experiment are recorded in the
 [v0.2.25 benchmark](benchmarks/2026-12-04-v0225-iq3s.md).
 
-The v0.2.24 main branch uses engine 0.1.72. IQ3_S is the recommended daily
-profile on the measured dual RX 7900 XTX rig. Paired IQ3_S and IQ4_XS results,
-build targets, and benchmark settings are in the
+Paired IQ3_S and IQ4_XS results for v0.2.24 (engine 0.1.72), build targets,
+and benchmark settings are in the
 [v0.2.24 benchmark record](benchmarks/2026-12-04-v0224-summary.md).
 
 ## Earlier development records

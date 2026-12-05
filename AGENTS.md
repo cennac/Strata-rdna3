@@ -2,7 +2,7 @@
 
 This is Cennac's independent RDNA3 optimization repository.
 
-- `main` tracks the measured RDNA3 v0.2.24 source, engine 0.1.72. IQ3_S is the recommended daily profile on the dual RX 7900 XTX rig.
+- `main` tracks the measured RDNA3 v0.2.25 source, engine 0.1.73. IQ3_S is the recommended daily profile on the dual RX 7900 XTX rig.
 - The legacy-20261110 engine 0.1.43 baseline is preserved at the `v0.1.43-rdna3.1` tag. Keep its measurements available for comparisons.
 - Compare the same weights, expert-profile seed, prompts, penalties, cache policy, output length, power limits and hardware. Record tokens/s and time to first token for one and two simultaneous requests.
 - A request on two GPUs is not a single physical GPU result. Combined throughput must use total tokens divided by batch wall time.
