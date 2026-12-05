@@ -1,5 +1,9 @@
 # rdna3
 
+The v0.2.27 development branch uses engine 0.1.74.2. The IQ3_S migration, the
+three-pair interleaved gate against v0.2.24 and the stage profile are recorded
+in the [v0.2.27 benchmark](benchmarks/2026-12-05-v0227-iq3s.md).
+
 The v0.2.25 development branch uses engine 0.1.73. The IQ3_S migration and
 first-batch expert refresh experiment are recorded in the
 [v0.2.25 benchmark](benchmarks/2026-12-04-v0225-iq3s.md).
