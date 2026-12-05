@@ -1,15 +1,21 @@
 # rdna3
 
-The v0.2.27 main branch uses engine 0.1.74.2. IQ3_S is the recommended daily
-profile on the measured dual RX 7900 XTX rig. The migration, the three-pair
-interleaved comparisons against v0.2.24 and v0.2.25 and the stage profile are
-recorded in the [v0.2.27 benchmark](benchmarks/2026-12-05-v0227-iq3s.md).
+The v0.2.28 main branch uses engine 0.1.75.0. IQ3_S is the recommended daily
+profile on the measured dual RX 7900 XTX rig. The migration, the three-build
+window against the serving v0.2.24 binary, the single-card settings and the
+single-card template are recorded in the
+[v0.2.28 benchmark](benchmarks/2026-12-05-v0228-iq3s.md).
 
-The home page numbers of both v0.2.27 builds come from running the public
+The home page numbers of both v0.2.28 builds come from running the public
 [template](dual-xxs.template.json) as written: 12 CPU expert workers and
-`STRATA_AUX_CPUS=auto`, no CPU list. The rig's own serving configuration
-(8 workers, auxiliary threads pinned to two CPUs) was measured against the
-template in the same window; the comparison is in the same record.
+`STRATA_AUX_CPUS=auto`, no CPU list; the v0.2.24 binary of the first column
+runs the rig's own serving configuration on two cards. The single-card row
+runs the [single-card template](single-xxs.template.json) on all three builds:
+the same arguments with a 256 MiB reserve, 20,480 resident K/V positions, an
+8-token window and no conversation parking, on a card that does not carry the
+vision encoder. `configure.py --gpu N` writes it for one HIP ordinal. The
+rig's IQ3_S service has run the v0.2.28 build since 2026-12-06 with its
+serving configuration unchanged apart from the executable.
 
 Qwen4-35B-A3B runs on upstream's single-card engine `strata-q4-lite`
 (`engine/src/q4lite`), which the Flash-Next optimizations above do not reach.
@@ -27,8 +33,10 @@ sources are identical; the difference is in the build). Build with
 [Qwen4 record](benchmarks/2026-12-05-qwen4-35b-a3b.md) has the measurements
 and the run configuration.
 
-The previous main version, v0.2.25, uses engine 0.1.73. The migration and
-first-batch expert refresh experiment are recorded in the
+The previous main version, v0.2.27, uses engine 0.1.74.2. The migration, the
+interleaved comparisons against v0.2.24 and v0.2.25 and the stage profile are
+recorded in the [v0.2.27 benchmark](benchmarks/2026-12-05-v0227-iq3s.md); the
+v0.2.25 migration (engine 0.1.73) in the
 [v0.2.25 benchmark](benchmarks/2026-12-04-v0225-iq3s.md).
 
 Paired IQ3_S and IQ4_XS results for v0.2.24 (engine 0.1.72), build targets,
@@ -79,7 +87,8 @@ budgets; the template leaves sizing to the engine.
   wall time including TTFT. Greedy, seed 42, presence penalty 1.5, caches disabled.
 - Data per round: [benchmarks/](benchmarks/), run plans in [experiments/](experiments/),
   numerical probes and audits in [validation/](validation/). Reproduction entry points:
-  [build.py](build.py), [bench.py](bench.py), [dual-xxs.template.json](dual-xxs.template.json).
+  [build.py](build.py), [bench.py](bench.py), [dual-xxs.template.json](dual-xxs.template.json),
+  [single-xxs.template.json](single-xxs.template.json).
   A day-level wrap-up in Chinese is in [benchmarks/2026-11-19-summary.md](benchmarks/2026-11-19-summary.md).
 
 ## Where the numbers stand (same-day, 2026-11-21)
