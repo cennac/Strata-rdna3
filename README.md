@@ -51,11 +51,11 @@ Qwen3.8-Flash-Next IQ3_S，双卡分层运行，每个请求输出 1,024 token�
 - CPU 专家池的 AVX2 多 token 内核（IQ3_S、Q5_0、Q2_0 等），配合自适应换入，约四分之三的路由专家常驻显存。
 - 合入上游的 wave32 IQ2/IQ3 内核补丁。
 
-运行参数见公开模板 [dual-xxs.template.json](rdna3/dual-xxs.template.json)。
+运行参数见公开模板 [dual-xxs.template.json](rdna3/dual-xxs.template.json)。上表的实测配置与模板有三处不同：专家池 8 个线程（模板为 12）、辅助线程固定在 CPU 9 和 19（模板为自动分配）、`STRATA_DOT_X4=0`（模板未设）。
 
 ### 测试机器
 
-- 显卡：2 × AMD Radeon RX 7900 XTX（Navi 31，gfx1100，24 GB），各走 PCIe 4.0 ×16。一张涡轮卡限制在 2300 MHz / 231 W，另一张 2500 MHz / 272 W。
+- 显卡：AMD Radeon RX 7900 XTX 24 GB ×2（Navi 31，gfx1100），Sapphire，两张型号不同：一张白金版（PULSE），一张涡轮版。主板 Z490，每张卡接 CPU 的 8 条通道，链路为 PCIe 3.0 ×8。涡轮卡限制在 2300 MHz / 231 W，白金卡 2500 MHz / 272 W。
 - CPU：Intel 10 核 20 线程处理器（Comet Lake 平台，工程样品），支持 AVX2，不支持 AVX-512。其中 8 个线程组成 CPU 专家池，1 个线程跑主机循环。
 - 内存：96 GB DDR4-2933。
 - 系统：Ubuntu 26.04.1 LTS；ROCm 10.1.0（HIP 7.16）。
