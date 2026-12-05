@@ -27,9 +27,49 @@
 
 ## RDNA3 fork
 
-This fork's `main` branch uses Strata v0.2.25 with engine 0.1.73. The measured dual RX 7900 XTX setup recommends Qwen3.8-Flash-Next IQ3_S for daily use. See the [RDNA3 notes](rdna3/README.md) and [v0.2.25 benchmark and build instructions](rdna3/benchmarks/2026-12-04-v0225-iq3s.md).
+本仓库在上游 Strata 之上维护面向 AMD RDNA3（gfx1100）的优化版。`main` 现在是 Strata v0.2.27（引擎 0.1.74.2）加本仓库的 RDNA3 优化，IQ3_S 是双 RX 7900 XTX 上的日用推荐配置。
 
-The legacy 0.1.43 baseline is available at [v0.1.43-rdna3.1](https://github.com/cennac/Strata-rdna3/tree/v0.1.43-rdna3.1). The install section below describes releases from upstream Strata.
+### 速度：上游 v0.2.27 原版与优化版
+
+Qwen3.8-Flash-Next IQ3_S，双卡分层运行，每个请求输出 1,024 token。同一天、同一组频率和功耗限制下，三个构建各独立加载一次、各跑两轮，取两轮中位数，单位 tok/s。单请求取引擎报告的解码速度；双并发取两路输出 token 总数除以整批墙钟时间。
+
+| 场景 | 现役 0.2.24 b547f 二进制 | 上游 v0.2.27 原版 | v0.2.27 RDNA3 优化版 |
+|---|---:|---:|---:|
+| 单物理卡 | 未测 | 未测 | 未测 |
+| 双卡单请求（中文） | 126.90 | 55.60 | **128.50** |
+| 双卡双并发（中文） | 183.20 | 109.85 | 180.35 |
+| 双卡单请求（代码） | 158.80 | 68.00 | **160.65** |
+| 双卡双并发（代码） | 237.05 | 107.30 | 235.60 |
+
+优化版比上游原版快 64%–136%。优化版与现役二进制、v0.2.25 RDNA3 属于同一速度水平：各做三组交错加载，逐组中位变化的差距都不超过 3.1%；对 v0.2.25 中文单路快 2.76%，其余三项互有胜负，对现役二进制单请求持平。逐轮数据、首字时间和交错结果见 [v0.2.27 基准记录](rdna3/benchmarks/2026-12-05-v0227-iq3s.md)。
+
+优化版相对上游原版的主要改动：
+
+- gfx1100 上的 wave32 DPP 归约和零 LDS MMVQ 解码核，覆盖更多形状，并修正了若干核的编译器调度退化。
+- 超连接读取用单发射核和对齐的 int8 权重，多卡分层下也能启用。
+- 路由的 top-k 与门铃发布合并为一次启动；CPU 算完的专家行直接在 GPU 上合并，等待并入后续内核。
+- CPU 专家池的 AVX2 多 token 内核（IQ3_S、Q5_0、Q2_0 等），配合自适应换入，约四分之三的路由专家常驻显存。
+- 合入上游的 wave32 IQ2/IQ3 内核补丁。
+
+运行参数见公开模板 [dual-xxs.template.json](rdna3/dual-xxs.template.json)。
+
+### 测试机器
+
+- 显卡：2 × AMD Radeon RX 7900 XTX（Navi 31，gfx1100，24 GB），各走 PCIe 4.0 ×16。一张涡轮卡限制在 2300 MHz / 231 W，另一张 2500 MHz / 272 W。
+- CPU：Intel 10 核 20 线程处理器（Comet Lake 平台，工程样品），支持 AVX2，不支持 AVX-512。其中 8 个线程组成 CPU 专家池，1 个线程跑主机循环。
+- 内存：96 GB DDR4-2933。
+- 系统：Ubuntu 26.04.1 LTS；ROCm 10.1.0（HIP 7.16）。
+- 运行方式：第 0–25 层在一张卡上，第 26–47 层在另一张卡上；MTP 推测解码，4 token 窗口、最多 3 个草稿 token。
+
+### 校验范围
+
+v0.2.27 优化版在两张卡上各通过稠密投影、MMVQ、GDN、MMVF、路由窗口、IQ 多 token 和 IQ3_S AVX2 专家核 7 组逐位校验，其中稠密投影各 4,080 项无失配。上游在这个版本新增的超连接读取自检在两张卡上都通过。本版本没有重跑百题质量测评，IQ4_XS 档和单卡未测。
+
+### 构建、运行与复测
+
+RDNA3 的改动说明、公开运行模板和历史实验见 [RDNA3 notes](rdna3/README.md)，每个版本的实测与合入依据见 [CHANGELOG](rdna3/CHANGELOG.md)。复测入口：[build.py](rdna3/build.py)、[bench.py](rdna3/bench.py)。
+
+早期的 0.1.43 基线保留在 [v0.1.43-rdna3.1](https://github.com/cennac/Strata-rdna3/tree/v0.1.43-rdna3.1)。下面的安装章节介绍的是上游 Strata 的发行版。
 
 ## Models
 
