@@ -155,10 +155,12 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
 #if defined(STRATA_USE_HIP)
+    bool gfx11 = false;
     {   // AMD wave32 WMMA (gfx11 / gfx12): the trunk projections of prompt batches go through Ling's WMMA GEMM (exact integer weights, group-scaled hi/lo activations, tc mode 2), as the Ling engine's defaults do;
         // other AMD targets (RDNA2) keep the dp4a / float GEMV.  STRATA_Q4_TC_MIN_N=0 turns it off, n > 0 sets the batch size from which it is used.
         cudaDeviceProp dp{};
         if (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) {
+            gfx11 = std::strncmp(dp.gcnArchName, "gfx11", 5) == 0;
             const char* e = std::getenv("STRATA_Q4_TC_MIN_N");
             ling32::gpu::g_tc_min_n = e ? std::atoi(e) : 16;
             ling32::gpu::g_tc_mode = 2;
@@ -200,8 +202,13 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
     I.has_ple = has_ple;
 #if defined(STRATA_USE_HIP)
-    // HIP graphs cost more than they save on RDNA (R9700, Compact: 46 tok/s with, 68 without): off unless STRATA_Q4_GRAPH=1
-    I.graphs = std::getenv("STRATA_Q4_GRAPH") != nullptr && std::getenv("STRATA_Q4_GRAPH")[0] == '1';
+    // HIP graphs cost more than they save on RDNA4 (R9700, Compact: 46 tok/s with, 68 without): off there unless STRATA_Q4_GRAPH=1.
+    // RDNA3 (gfx11): the speculative window only starts through a graph, so without the graphs the MTP sidecar is loaded
+    // and never used (every request decodes one token at a time).  On an RX 7900 XTX that loss is far larger than the
+    // graph cost, so there the graphs are on unless STRATA_Q4_GRAPH=0, as in the CUDA build.  The measurements are in the
+    // fork's rdna3/benchmarks records (Qwen4-35B-A3B).
+    const char* graph_env = std::getenv("STRATA_Q4_GRAPH");
+    I.graphs = gfx11 ? (graph_env == nullptr || graph_env[0] != '0') : (graph_env != nullptr && graph_env[0] == '1');
 #else
     I.graphs = std::getenv("STRATA_Q4_GRAPH") == nullptr || std::getenv("STRATA_Q4_GRAPH")[0] != '0';
 #endif

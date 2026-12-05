@@ -11,6 +11,18 @@ The home page numbers of both v0.2.27 builds come from running the public
 (8 workers, auxiliary threads pinned to two CPUs) was measured against the
 template in the same window; the comparison is in the same record.
 
+Qwen4-35B-A3B runs on upstream's single-card engine `strata-q4-lite`
+(`engine/src/q4lite`), which the Flash-Next optimizations above do not reach.
+Upstream's HIP build leaves graphs off, and the speculative window only starts
+through a graph, so the released AMD binary never uses the draft layer. The
+fork turns the graphs on by default on gfx11 (`STRATA_Q4_GRAPH=0` turns them
+off). On one RX 7900 XTX, Balanced tier, the same interleaved window gives
+73.10 → 108.05 tok/s (Chinese, one request) and 72.85 → 124.20 (code), with
+greedy outputs identical to the release binary. Build with
+`cmake -S engine/src/q4lite -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH=gfx1100`; the
+[Qwen4 record](benchmarks/2026-12-05-qwen4-35b-a3b.md) has the measurements
+and the run configuration.
+
 The previous main version, v0.2.25, uses engine 0.1.73. The migration and
 first-batch expert refresh experiment are recorded in the
 [v0.2.25 benchmark](benchmarks/2026-12-04-v0225-iq3s.md).
