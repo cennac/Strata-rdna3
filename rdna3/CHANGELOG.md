@@ -1,5 +1,13 @@
 # 更新记录
 
+## Qwen4 分离主模型和草稿路由（2026-12-06）
+
+- 新增 `STRATA_Q4_FAST_DRAFT_ROUTER` 单独控制 MTP 草稿快速路由。双卡对照中，闭包题错答只在启用主模型快速路由时复现。参考路由加 `STRATA_ROUTE_WIN=1` 保持 v8 29/30，同场 1024 token 单路中文 153.60 → 160.70、Python 170.35 → 178.55 tok/s。[实测与复测](benchmarks/2026-12-06-qwen4-window-router.md)
+
+## Qwen4 GGUF 双卡快速路由对照（2026-12-06）
+
+- 新增 `STRATA_Q4_FAST_ROUTER=0`，用于单独关闭 256 专家 top-8 快速路由。双 RX 7900 XTX 同二进制复测，关闭快速路由及融合专家计划时 v8 为 29/30，开启两项时为 28/30。[实测与复测](benchmarks/2026-12-06-qwen4-fast-router-ab.md)
+
 ## Qwen4-35B-A3B GGUF：双 RX 7900 XTX 流水线 MTP K2（2026-12-06）
 
 - 使用 v0.2.26 官方 HIP 主引擎 0.1.74，22/18 分层、专家常驻、Qwen4 Q8 MTP。关闭批量自提交后，两组流水线草稿验证生效。

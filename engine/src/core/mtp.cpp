@@ -1498,7 +1498,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             native_router_top10_multi(logits_, ids_, w_, T, cs);
         }
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite 256 x 8 router, one launch for the window (T >= 1)
-        else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, K)) {
+        else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, K, /*draft=*/true)) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_topk_logits(logits_, ids_, w_, T, cs);
         }
@@ -2681,7 +2681,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             native_router_top10_multi(logits_, ids_, w_, T, cs);
         }
 #ifdef STRATA_Q4_OPT   // qwen4-opt: as in record_rest
-        else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, K)) {
+        else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, K, /*draft=*/true)) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_topk_logits(logits_, ids_, w_, T, cs);
         }

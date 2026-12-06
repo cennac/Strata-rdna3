@@ -18,7 +18,24 @@ inline bool q4_opt_enabled() {
 constexpr bool q4_opt_enabled() { return false; }
 #endif
 
-/// the 256 experts / top-8 router shape of Qwen4-35B-A3B (the fused router and plan kernels exist for this shape only)
-inline bool q4_router_fast(long long n_expert, long long k) { return q4_opt_enabled() && n_expert == 256 && k == 8; }
+/// The Qwen4-35B-A3B router handles 256 experts and selects eight.
+inline bool q4_router_fast(long long n_expert, long long k, bool draft = false) {
+#ifdef STRATA_Q4_OPT
+    static const bool target_on = [] {
+        const char* value = std::getenv("STRATA_Q4_FAST_ROUTER");
+        return value == nullptr || value[0] != '0';
+    }();
+    static const bool draft_on = [] {
+        const char* value = std::getenv("STRATA_Q4_FAST_DRAFT_ROUTER");
+        return value == nullptr ? target_on : value[0] != '0';
+    }();
+    return (draft ? draft_on : target_on) && q4_opt_enabled() && n_expert == 256 && k == 8;
+#else
+    (void)n_expert;
+    (void)k;
+    (void)draft;
+    return false;
+#endif
+}
 
 }  // namespace strata::core
