@@ -33,6 +33,12 @@ sources are identical; the difference is in the build). Build with
 [Qwen4 record](benchmarks/2026-12-05-qwen4-35b-a3b.md) has the measurements
 and the run configuration.
 
+The dual-card Qwen4 GGUF path uses the official HIP main engine 0.1.74.
+With 22/18 layers and two pipelined MTP groups, K2 measured 97.60 / 145.55
+tok/s for Chinese and 106.90 / 166.35 tok/s for Python (one request / two
+requests combined). See the [dual-card benchmark](benchmarks/2026-12-06-qwen4-dual-mtp.md)
+and its [K2 template](dual-qwen4-k2.template.json).
+
 The previous main version, v0.2.27, uses engine 0.1.74.2. The migration, the
 interleaved comparisons against v0.2.24 and v0.2.25 and the stage profile are
 recorded in the [v0.2.27 benchmark](benchmarks/2026-12-05-v0227-iq3s.md); the

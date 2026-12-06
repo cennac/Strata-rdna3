@@ -13,12 +13,15 @@ def main():
  p.add_argument('--output', required=True, type=Path)
  p.add_argument('--repeats', type=int, default=3)
  p.add_argument('--tokens', type=int, default=1024)
+ p.add_argument('--presence-penalty', type=float, default=1.5, help='0 omits penalty fields')
  p.add_argument('--first-code-dual', action='store_true',
                 help='measure code dual before and after the other workloads (use --repeats 1 per fresh engine)')
  a = p.parse_args()
  if a.output.exists():p.error('Output exists; choose another filename')
  def request(kind,lane,barrier,tokens):
-  body={'model':a.model,'messages':[{'role':'user','content':f'任务编号{lane}。\n'+PROMPTS[kind]}],'max_tokens':tokens,'temperature':0,'top_k':1,'top_p':1,'seed':42,'presence_penalty':1.5,'frequency_penalty':0,'cache_prompt':False,'reasoning_effort':'none','chat_template_kwargs':{'enable_thinking':False},'stream':True,'stream_options':{'include_usage':True}}
+  body={'model':a.model,'messages':[{'role':'user','content':f'任务编号{lane}。\n'+PROMPTS[kind]}],'max_tokens':tokens,'temperature':0,'top_k':1,'top_p':1,'seed':42,'cache_prompt':False,'reasoning_effort':'none','chat_template_kwargs':{'enable_thinking':False},'stream':True,'stream_options':{'include_usage':True}}
+  if a.presence_penalty:
+   body.update(presence_penalty=a.presence_penalty, frequency_penalty=0)
   req=urllib.request.Request(a.url.rstrip('/')+'/v1/chat/completions',data=json.dumps(body,ensure_ascii=False).encode(),headers={'Content-Type':'application/json'})
   barrier.wait();start=time.perf_counter();first=None;text=[];timings={};usage={};finish=None
   with urllib.request.urlopen(req,timeout=300) as f:
