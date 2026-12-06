@@ -12,6 +12,9 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/kernels/native_router.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -20,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -268,6 +272,183 @@ int main() {
             }
         }
     }
+
+#ifdef STRATA_Q4_OPT
+    // qwen4-opt (the q4_lite shape): the fused 256 x 8 router + all-resident plan (route_and_plan_256x8, one launch) and the two-launch path
+    // of the same device (native_router_topk_logits, then resident_plan: its one-warp kernel up to 32 entries, the block kernel above)
+    // against host replays of the plan's contract.  1..8 tokens; logits quantised to 0.25, reduced to three values (many ties) and all
+    // equal (nothing but ties); with and without a slot table; and expert 5 given the top logit of every token while it is not resident
+    // (both paths leave an empty plan and set *plan_err).  Each case is run 33 times: the fused launch's every repeat must equal its first
+    // (a launch whose result depends on timing is a failure even when one of its results is right).  Checked and named separately: the
+    // two routers' ids / weights; the fused plan against the replay of the fused ids; the two-launch plan against the replay of the
+    // reference ids.  Not taken (STRATA_Q4_ROUTE_PLAN=0, a card without __match_any_sync): said and skipped.
+    if (!k::route_and_plan_256x8_supported()) {
+        std::printf("route_and_plan_256x8: not taken on this device, skipped\n");
+    } else {
+        const int K8 = 8, NE8 = 256, REPEATS = 33;
+        const long long capx8 = (long long) 8 * K8;
+        const long long ptr_off8 = ((4 + (capx8 + 1) + 2 * capx8) + 1) & ~1ll;
+        const size_t words8 = (size_t) (ptr_off8 + 4 * capx8 + capx8 + 16);
+        int32_t *d_ids8, *d_refids8, *d_plan8, *d_refplan8, *d_res8;
+        float *d_logits8, *d_w8, *d_refw8;
+        uint32_t* d_err8;
+        ck(cudaMalloc(&d_ids8, 64 * 4), "ids8");
+        ck(cudaMalloc(&d_refids8, 64 * 4), "refids8");
+        ck(cudaMalloc(&d_plan8, words8 * 4), "plan8");
+        ck(cudaMalloc(&d_refplan8, words8 * 4), "refplan8");
+        ck(cudaMalloc(&d_res8, NE8 * 4), "res8");
+        ck(cudaMalloc(&d_logits8, 8 * NE8 * 4), "logits8");
+        ck(cudaMalloc(&d_w8, 64 * 4), "w8");
+        ck(cudaMalloc(&d_refw8, 64 * 4), "refw8");
+        ck(cudaMalloc(&d_err8, 4), "err8");
+        cudaStream_t st8 = nullptr;   // the router kernel's launcher refuses a null stream
+        ck(cudaStreamCreate(&st8), "stream8");
+        std::vector<int32_t> res8(NE8);
+        for (int e = 0; e < NE8; ++e) res8[e] = (e * 149 + 7) % 1000;
+        // the host replay of the plan (the contract of the first section: distinct experts in routing order, entries ascending)
+        std::vector<int32_t> r_counts, r_start, r_dst, r_tok;
+        std::vector<unsigned long long> r_ptr;
+        auto replay8 = [&](const std::vector<int32_t>& ids, int n, const std::vector<int32_t>& resv, bool use_off) {
+            std::vector<int> first_seen;
+            for (int i = 0; i < n; ++i) {
+                int g = -1;
+                for (size_t q = 0; q < first_seen.size(); ++q)
+                    if (first_seen[q] == ids[i]) g = (int) q;
+                if (g < 0) first_seen.push_back(ids[i]);
+            }
+            const int groups = (int) first_seen.size();
+            r_counts = {groups, n, 0};
+            r_start.assign((size_t) groups + 1, 0);
+            r_dst.assign((size_t) n, 0);
+            r_tok.assign((size_t) n, 0);
+            r_ptr.clear();
+            int pos = 0;
+            for (int g = 0; g < groups; ++g) {
+                r_start[(size_t) g] = pos;
+                const long long slot = resv[(size_t) first_seen[(size_t) g]];
+                r_ptr.push_back((unsigned long long) (uintptr_t) cache_base +
+                                (use_off ? off[(size_t) slot] : (unsigned long long) slot * (unsigned long long) blob));
+                for (int i = 0; i < n; ++i)
+                    if (ids[(size_t) i] == first_seen[(size_t) g]) { r_dst[(size_t) pos] = i; r_tok[(size_t) pos] = i / K8; ++pos; }
+            }
+            r_start[(size_t) groups] = n;
+            return groups;
+        };
+        // names every word of a plan that differs from the replay (the first few, with both values)
+        auto plan_diff = [&](const std::vector<int32_t>& plan, int n) {
+            std::string out;
+            auto cmp = [&](const char* name, const int32_t* a, const int32_t* b, size_t words) {
+                for (size_t i = 0; i < words; ++i) {
+                    if (a[i] == b[i]) continue;
+                    out += std::string(" ") + name + "[" + std::to_string(i) + "]=" + std::to_string(a[i]) + " (replay " + std::to_string(b[i]) + ")";
+                    if (out.size() > 200) break;
+                }
+            };
+            const int groups = r_counts[0];
+            if (groups >= 1 && groups <= n) {
+                cmp("counts", plan.data(), r_counts.data(), 3);
+                cmp("start", plan.data() + 4, r_start.data(), r_start.size());
+                cmp("dst", plan.data() + 4 + capx8 + 1, r_dst.data(), (size_t) n);
+                cmp("tok", plan.data() + 4 + 2 * capx8 + 1, r_tok.data(), (size_t) n);
+                cmp("ptr", plan.data() + ptr_off8, reinterpret_cast<const int32_t*>(r_ptr.data()), r_ptr.size() * 2);
+            }
+            if (plan[(size_t) (ptr_off8 + 4 * capx8)] != n)
+                out += " start2[0]=" + std::to_string(plan[(size_t) (ptr_off8 + 4 * capx8)]) + " (replay " + std::to_string(n) + ")";
+            return out;
+        };
+        int fused_cases = 0, fused_bad = 0, unstable = 0;
+        for (int n_tok = 1; n_tok <= 8; ++n_tok) {
+            for (int variant = 0; variant < 6; ++variant) {
+                std::vector<float> logits((size_t) n_tok * NE8);
+                for (float& v : logits) v = 0.25f * (float) ((int) (rng() % 41) - 20);
+                if (variant == 2) for (float& v : logits) v = (float) ((int) (rng() % 3) - 1);
+                if (variant == 3) for (float& v : logits) v = 1.f;
+                const bool use_off = (variant & 1) != 0;
+                const bool hole = variant >= 4;   // expert 5: the top logit of every token, and not resident
+                if (hole) for (int t = 0; t < n_tok; ++t) logits[(size_t) t * NE8 + 5] = 8.f;
+                ck(cudaMemcpy(d_logits8, logits.data(), logits.size() * 4, cudaMemcpyHostToDevice), "logits8");
+                std::vector<int32_t> resv = res8;
+                if (hole) resv[5] = -1;
+                ck(cudaMemcpy(d_res8, resv.data(), NE8 * 4, cudaMemcpyHostToDevice), "resv8");
+                const int n = n_tok * K8;
+                std::vector<int32_t> ids8(64), plan8(words8), first_ids8, first_plan8;
+                std::vector<float> w8(64);
+                uint32_t err8 = 0;
+                int differ = 0;
+                for (int rep = 0; rep < (hole ? 1 : REPEATS); ++rep) {
+                    // the fused launch
+                    ck(cudaMemset(d_err8, 0, 4), "err8_0");
+                    ck(cudaMemset(d_ids8, 0xAB, 64 * 4), "fill_ids8");
+                    ck(cudaMemset(d_w8, 0xAB, 64 * 4), "fill_w8");
+                    ck(cudaMemset(d_plan8, 0xAB, words8 * 4), "fill_plan8");
+                    k::route_and_plan_256x8(d_logits8, d_ids8, d_w8, n_tok, d_res8, cache_base, use_off ? d_off : nullptr, blob, d_plan8, capx8,
+                                            st8, d_err8);
+                    ck(cudaStreamSynchronize(st8), "sync_fused");
+                    ck(cudaMemcpy(ids8.data(), d_ids8, (size_t) n * 4, cudaMemcpyDeviceToHost), "ids8_r");
+                    ck(cudaMemcpy(w8.data(), d_w8, (size_t) n * 4, cudaMemcpyDeviceToHost), "w8_r");
+                    ck(cudaMemcpy(plan8.data(), d_plan8, words8 * 4, cudaMemcpyDeviceToHost), "plan8_r");
+                    ck(cudaMemcpy(&err8, d_err8, 4, cudaMemcpyDeviceToHost), "err8_r");
+                    if (rep == 0) {
+                        first_ids8 = ids8;
+                        first_plan8 = plan8;
+                    } else if (ids8 != first_ids8 || plan8 != first_plan8 || err8 != 0) {
+                        ++differ;
+                    }
+                }
+                ids8 = first_ids8;
+                plan8 = first_plan8;
+                // the two-launch path: the router kernel, then the plan kernel on its ids
+                std::vector<int32_t> refids8(64), refplan8(words8);
+                std::vector<float> refw8(64);
+                uint32_t referr8 = 0;
+                ck(cudaMemset(d_err8, 0, 4), "ref_err8_0");
+                ck(cudaMemset(d_refids8, 0xAB, 64 * 4), "fill_refids8");
+                ck(cudaMemset(d_refw8, 0xAB, 64 * 4), "fill_refw8");
+                k::native_router_topk_logits(d_logits8, d_refids8, d_refw8, n_tok, st8);
+                ck(cudaMemset(d_refplan8, 0xAB, words8 * 4), "fill_refplan8");
+                k::resident_plan(d_refids8, n, K8, d_res8, NE8, cache_base, use_off ? d_off : nullptr, blob, d_refplan8, capx8, nullptr, 7u,
+                                 st8, d_err8);
+                ck(cudaStreamSynchronize(st8), "sync_ref_plan");
+                ck(cudaMemcpy(refids8.data(), d_refids8, (size_t) n * 4, cudaMemcpyDeviceToHost), "refids8_r");
+                ck(cudaMemcpy(refw8.data(), d_refw8, (size_t) n * 4, cudaMemcpyDeviceToHost), "refw8_r");
+                ck(cudaMemcpy(refplan8.data(), d_refplan8, words8 * 4, cudaMemcpyDeviceToHost), "refplan8_r");
+                ck(cudaMemcpy(&referr8, d_err8, 4, cudaMemcpyDeviceToHost), "referr8_r");
+                std::string why;
+                if (hole) {   // every token routes to expert 5: nothing to run
+                    if (err8 != 1 || plan8[0] != 0 || plan8[1] != 0 || plan8[2] != 0) why += " fused: not an empty plan with plan_err";
+                    if (referr8 != 1 || refplan8[0] != 0 || refplan8[1] != 0 || refplan8[2] != 0) why += " split: not an empty plan with plan_err";
+                } else {
+                    if (err8 != 0) why += " fused: plan_err set";
+                    if (differ != 0) { why += " fused: " + std::to_string(differ) + " of " + std::to_string(REPEATS - 1) + " repeats differ from the first"; ++unstable; }
+                    if (std::memcmp(ids8.data(), refids8.data(), (size_t) n * 4) != 0) {
+                        why += " ids:";
+                        for (int i = 0; i < n; ++i)
+                            if (ids8[(size_t) i] != refids8[(size_t) i]) why += " [" + std::to_string(i) + "]" + std::to_string(ids8[(size_t) i]) + "!=" + std::to_string(refids8[(size_t) i]);
+                    }
+                    if (std::memcmp(w8.data(), refw8.data(), (size_t) n * 4) != 0) why += " weights differ";
+                    replay8(ids8, n, resv, use_off);
+                    const std::string fused_diff = plan_diff(plan8, n);
+                    if (!fused_diff.empty()) why += " fused plan vs replay of fused ids:" + fused_diff;
+                    replay8(refids8, n, resv, use_off);
+                    if (referr8 != 0) why += " split: plan_err set";
+                    const std::string split_diff = plan_diff(refplan8, n);
+                    if (!split_diff.empty()) why += " split plan vs replay of reference ids:" + split_diff;
+                }
+                ++fused_cases;
+                if (!why.empty()) {
+                    std::printf("    *** route_and_plan_256x8 n_tok=%d variant=%d (err %u / %u):%s ***\n", n_tok, variant, err8, referr8, why.c_str());
+                    ++fused_bad;
+                }
+            }
+        }
+        std::printf("route_and_plan_256x8: %d cases, %d failures (%d with repeats that differ)\n", fused_cases, fused_bad, unstable);
+        cases += fused_cases;
+        bad += fused_bad;
+        cudaFree(d_ids8); cudaFree(d_refids8); cudaFree(d_plan8); cudaFree(d_refplan8); cudaFree(d_res8); cudaFree(d_logits8);
+        cudaFree(d_w8); cudaFree(d_refw8); cudaFree(d_err8);
+        ck(cudaStreamDestroy(st8), "stream8 destroy");
+    }
+#endif
 
     std::printf("resident_plan: %d cases, %d failures\n", cases, bad);
     if (bad) return 1;

@@ -141,8 +141,9 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
                    bool allow_partial = false);
 #ifdef STRATA_Q4_OPT
-/// Fused router top-8 (256 experts) + all-resident plan in a single launch (n_tok in 1..8); alesha-pro/Strata qwen4-opt.  CUDA sm_70+ only:
-/// `route_and_plan_256x8_supported()` says whether the device takes it (false on HIP and on Pascal, the two-launch path runs there).
+/// Fused router top-8 (256 experts) + all-resident plan in a single launch (n_tok in 1..8); alesha-pro/Strata qwen4-opt.  CUDA sm_70+ and
+/// HIP (wave32): `route_and_plan_256x8_supported()` says whether the device takes it (false on Pascal and with STRATA_Q4_ROUTE_PLAN=0,
+/// the two-launch path runs there).
 bool route_and_plan_256x8_supported();
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,

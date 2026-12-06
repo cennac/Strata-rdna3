@@ -1636,8 +1636,9 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     }
 }
 
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA only (the match-any kernels need sm_70+).
+#ifdef STRATA_Q4_OPT
+// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA (the match-any kernels need sm_70+)
+// and HIP (gfx10+ in wave32, the only wavefront Strata's HIP kernels are built for; __match_any_sync is a HIP warp intrinsic there too).
 __device__ __forceinline__ int32_t topk_256x8_warp(const float* __restrict__ logits,
                                                     int32_t* __restrict__ ids,
                                                     float* __restrict__ weights) {
@@ -1694,7 +1695,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     const int lane = threadIdx.x;
     const int32_t eid = topk_256x8_warp(logits, ids, weights);
     const int32_t slot = (lane < 8 && eid >= 0 && eid < 256) ? res[eid] : -1;
-    if (__any_sync(0xffffffffu, lane < 8 && slot < 0)) {
+    if (__any_sync(0xffffffffull, lane < 8 && slot < 0)) {
         if (lane == 0) {
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
@@ -1740,7 +1741,7 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const int n = n_tok * 8;
     const int32_t eid = (lane < n) ? s_ids[lane] : (-2 - lane);
     const int32_t slot = (lane < n && eid >= 0 && eid < 256) ? res[eid] : -1;
-    if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
+    if (__any_sync(0xffffffffull, lane < n && slot < 0)) {
         if (lane == 0) {
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
@@ -1756,7 +1757,7 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     int32_t* start2 = pl + ptr_off + 4 * capx;
 
     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
-    const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
+    const unsigned match = __match_any_sync(0xffffffffull, eid) & active;
     const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
     const bool is_first = (lane < n) && (first_j == lane);
     const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
@@ -1840,11 +1841,21 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
         return;
     }
 
+    // A group's entries in index order, as the plan's contract has them (the host replay in resident_plan_parity), and the same
+    // on every launch: the rank is counted, not taken from an atomic.  rank_in_grp = atomicAdd(&s_cnt[f], 1) ordered the entries of
+    // one expert across warps by arrival (RDNA3 change: on a 7900 XTX 4 of 32 identical launches differed, the two entries of one
+    // expert from tokens 0 and 4 swapped).
     int32_t f = -1;
     int32_t rank_in_grp = 0;
     if (tid < n) {
         f = s_first[eid];
-        rank_in_grp = atomicAdd(&s_cnt[f], 1);
+        int size = 0;
+        for (int j = 0; j < n; ++j) {
+            const bool same = s_first[s_ids[j]] == f;
+            rank_in_grp += same && j < tid;
+            size += same;
+        }
+        if (f == tid) s_cnt[tid] = size;   // the group's first entry is its one writer
     }
     __syncthreads();
 
@@ -1910,7 +1921,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
     const int lane = threadIdx.x;
     const int32_t eid = (lane < n) ? ids[lane] : (-2 - lane);
     const int32_t slot = (lane < n && eid >= 0 && eid < n_expert) ? res[eid] : -1;
-    if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
+    if (__any_sync(0xffffffffull, lane < n && slot < 0)) {
         if (lane == 0) {
             if (skip != nullptr) *skip = 0;
             else {
@@ -1949,7 +1960,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
 
     // T == 2..4 (n <= 32): single-cycle Ampere __match_any_sync grouping, zero shared memory, zero barriers!
     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
-    const unsigned match = __match_any_sync(0xffffffffu, eid) & active;
+    const unsigned match = __match_any_sync(0xffffffffull, eid) & active;
     const int first_j = (lane < n) ? (__ffs(match) - 1) : lane;
     const bool is_first = (lane < n) && (first_j == lane);
     const int rank_in_group = (lane < n) ? __popc(match & ((1u << lane) - 1u)) : 0;
@@ -2239,8 +2250,8 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                                                                   blob, plan, capx, skip, ring, plan_err);
         }
     } else {
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-        if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+, q4_lite)
+#ifdef STRATA_Q4_OPT
+        if (n_entries <= 32 && k == 8 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+, q4_lite; the 256 x 8 routing)
             resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
                 ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
         } else
@@ -2260,13 +2271,15 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     }
     check("resident_plan");
 }
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+#ifdef STRATA_Q4_OPT
 bool route_and_plan_256x8_supported() {
+    static const char* knob = std::getenv("STRATA_Q4_ROUTE_PLAN");   // =0: the two-launch path again, for an A/B on one binary
+    if (knob != nullptr && knob[0] == '0') return false;
     if (!strata::core::q4_opt_enabled()) return false;
     int dev = 0, major = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
-    return major >= 7;   // __match_any_sync: Volta and newer (Pascal and HIP keep the two-launch path)
+    return major >= 7;   // __match_any_sync: Volta and newer; HIP reports the gfx family (10 and newer are wave32 RDNA)
 }
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,
@@ -2284,10 +2297,6 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     }
     check("route_and_plan_256x8");
 }
-#elif defined(STRATA_Q4_OPT)   // HIP: the fused kernels are CUDA-only
-bool route_and_plan_256x8_supported() { return false; }
-void route_and_plan_256x8(const float*, int32_t*, float*, int, const int32_t*, const uint8_t*, const unsigned long long*, long long,
-                          int32_t*, long long, void*, uint32_t*) {}
 #endif
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,

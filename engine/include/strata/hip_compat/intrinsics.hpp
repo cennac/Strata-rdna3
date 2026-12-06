@@ -6,6 +6,7 @@
 #include <hip/hip_version.h>
 
 #include <cstdint>
+#include <type_traits>
 
 #include "dp4a_rdna1.hpp"
 
@@ -136,6 +137,23 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
     return static_cast<unsigned>(__ballot(predicate));
 }
 
+// CUDA's __any_sync / __match_any_sync over the full wave.  As in HIP's own *_sync forms the mask is a 64-bit integer (a 32-bit
+// literal is refused at compile time there too, so a kernel written for both keeps one literal); HIP has no hardware match;
+// __match_any is its wave loop, as slow as the number of distinct values.
+template <typename MaskT>
+__device__ __forceinline__ int any_sync(MaskT mask, int predicate) {
+    static_assert(std::is_integral<MaskT>::value && sizeof(MaskT) == 8, "The mask must be a 64-bit integer.");
+    require_full_wave_mask(static_cast<uint32_t>(mask));
+    return __any(predicate);
+}
+
+template <typename MaskT, typename T>
+__device__ __forceinline__ unsigned long long match_any_sync(MaskT mask, T value) {
+    static_assert(std::is_integral<MaskT>::value && sizeof(MaskT) == 8, "The mask must be a 64-bit integer.");
+    require_full_wave_mask(static_cast<uint32_t>(mask));
+    return __match_any(value);
+}
+
 }  // namespace strata::hip_compat
 
 #define __dp4a(a, b, c) (::strata::hip_compat::dp4a((a), (b), (c)))
@@ -148,6 +166,8 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
 #define __shfl_up_sync(...) (::strata::hip_compat::shfl_up_sync(__VA_ARGS__))
 #define __shfl_sync(...) (::strata::hip_compat::shfl_sync(__VA_ARGS__))
 #define __ballot_sync(mask, predicate) (::strata::hip_compat::ballot_sync((mask), (predicate)))
+#define __any_sync(mask, predicate) (::strata::hip_compat::any_sync((mask), (predicate)))
+#define __match_any_sync(mask, value) (::strata::hip_compat::match_any_sync((mask), (value)))
 #if HIP_VERSION_MAJOR < 7
 #define __syncwarp(...) (::strata::hip_compat::syncwarp(__VA_ARGS__))
 #endif
