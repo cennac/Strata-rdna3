@@ -39,6 +39,7 @@ static void clear_all_gfx11_vars() {
     for (const auto& kv : strata::core::gfx11_discrete_exact_env("gfx1100", false, true)) unset_var(kv.first.c_str());
     for (const auto& kv : strata::core::gfx11_discrete_wmma_env("gfx1100", false)) unset_var(kv.first.c_str());
     for (const auto& kv : strata::core::gfx11_discrete_parallel_env("gfx1100", 4, false)) unset_var(kv.first.c_str());
+    unset_var("STRATA_ATTN_LANECELL");   // not in the q4_lite table: unset it by name too
     unset_var("STRATA_GFX11_DEFAULTS");
     unset_var("STRATA_GFX11_WMMA_DEFAULTS");
     unset_var("STRATA_DEFAULTS");
@@ -53,8 +54,11 @@ int main() {
         const auto ex_lin = gfx11_discrete_exact_env(g, false, false);
         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
         const auto wm     = gfx11_discrete_wmma_env(g, false);
-        CHECK(ex_lin.size() == 24);
-        CHECK(ex_win.size() == 26);
+        // Qwen4-35B-A3B (q4_lite) leaves STRATA_ATTN_LANECELL out: the row kernel is the faster form at 8 query heads a KV head
+        const size_t exact = gfx11_q4_lite_shape() ? 23 : 24;
+        CHECK(ex_lin.size() == exact);
+        CHECK(ex_win.size() == exact + 2);
+        CHECK(has_kv(ex_lin, "STRATA_ATTN_LANECELL", "1") == !gfx11_q4_lite_shape());
         CHECK(wm.size() == 12);
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
         CHECK(has_kv(ex_lin, "STRATA_GDN_PP", "2"));
