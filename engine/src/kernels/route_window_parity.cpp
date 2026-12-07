@@ -3,7 +3,8 @@
 // `moe_route_window` replaces n per-token (projection + top-k) pairs by one multi-column BF16 projection and one
 // n-token top-k.  Speculative decoding is exact only if a token's route does not depend on how many tokens share
 // its window, so both batched kernels must equal their one-token forms exactly - this checks that on random data
-// shaped like the router (2560 -> 256, top-10) and like the shared-expert gate (2560 -> 1).
+// shapes like the router (2560 -> 256, top-10 of Flash-Next; 2048 -> 256, top-8 of Qwen4-35B-A3B) and like the shared-expert gate
+// (2560 -> 1, 2048 -> 1).
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/router_top10.hpp"
 
@@ -22,11 +23,9 @@ void ck(cudaError_t e, const char* what) {
 uint16_t bf16(float f) { uint32_t i; std::memcpy(&i, &f, 4); return (uint16_t) ((i + ((i >> 16) & 1u) + 0x7FFFu) >> 16); }
 }  // namespace
 
-int main() {
-    const int N = 2560, E = 256, K = 10;
+static int shape(int N, int E, int K, std::mt19937& rng, std::normal_distribution<float>& nd) {
     int bad = 0;
-    std::mt19937 rng(7);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::printf("router %d -> %d, top-%d:\n", N, E, K);
     for (int n_out : {E, 1}) {
         for (int T : {1, 2, 3, 4, 5, 6}) {
             std::vector<uint16_t> w((size_t) n_out * N);
@@ -70,6 +69,15 @@ int main() {
             cudaFree(dw); cudaFree(dx); cudaFree(dy1); cudaFree(dyn);
         }
     }
+    return bad;
+}
+
+int main() {
+    int bad = 0;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    bad += shape(2560, 256, 10, rng, nd);   // Flash-Next
+    bad += shape(2048, 256, 8, rng, nd);    // Qwen4-35B-A3B
     std::printf(bad ? "route_window_parity: %d FAILURES\n" : "route_window_parity OK\n", bad);
     return bad ? 1 : 0;
 }
