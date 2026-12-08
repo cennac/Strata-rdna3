@@ -6832,12 +6832,11 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     using F = Fmt<TD>;
     static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14)), "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     constexpr int kWarps = NT / 32;
-    constexpr bool kStageSplit = (TD == 18 || TD == 21);
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    constexpr int kGridN = (TD == 21) ? 512 : (TD == 18) ? 256 : 1;
-#else
-    constexpr int kGridN = (TD == 21) ? 1024 : (TD == 18) ? 512 : 1;
-#endif
+    // native_down_lds_kernel.  0.2.29: upstream stages the IQ2 grids split into u32 halves here (stage_iq2_split) and sizes
+    // the table for it; this repository's wave32 HIP branch of Split<>::load reads the global LUT and never this table, so
+    // the table takes upstream's size (it must match what the staging writes: an IQ2_S table of the old size was overrun).
+    constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
+    constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : 1;
     __shared__ uint32_t sgrid[kGridN];
     extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
     const int g = blockIdx.y;
