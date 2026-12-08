@@ -1167,7 +1167,16 @@ template<> struct Split<16> {   // IQ2_XXS
         const int q2 = get_int_b2(bq2->qs, iqs);
         const uint8_t* aux8 = (const uint8_t*) &q2;
         const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
+        // RDNA3 (0.2.29 merge): the wave32 HIP branch below reads the grid straight from the global LUT, whatever STAGE_GRID
+        // says.  Upstream stages the IQ2 grids split into u32 halves and reads s_grid[...] in its STAGE_GRID branch; this
+        // repository's HIP sign path takes grid_pos as one uint2 and was never a staged reader, so with the pointer
+        // upstream nulls for STAGE_GRID it dereferenced null once 0.2.29 made the down kernel stage the IQ2 types too.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        (void) s_grid;
+        const uint2* grid_lut = (const uint2*) iq2xxs_grid;
+#else
         const uint2* grid_lut = STAGE_GRID ? nullptr : (const uint2*) iq2xxs_grid;
+#endif
         W r;
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
@@ -1238,7 +1247,16 @@ template<> struct Split<17> : SplitLs2 {   // IQ2_XS
         const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
         const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
         const uint16_t* q2 = (const uint16_t*) &q2_packed;
+        // RDNA3 (0.2.29 merge): the wave32 HIP branch below reads the grid straight from the global LUT, whatever STAGE_GRID
+        // says.  Upstream stages the IQ2 grids split into u32 halves and reads s_grid[...] in its STAGE_GRID branch; this
+        // repository's HIP sign path takes grid_pos as one uint2 and was never a staged reader, so with the pointer
+        // upstream nulls for STAGE_GRID it dereferenced null once 0.2.29 made the down kernel stage the IQ2 types too.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        (void) s_grid;
+        const uint2* grid_lut = (const uint2*) iq2xs_grid;
+#else
         const uint2* grid_lut = STAGE_GRID ? nullptr : (const uint2*) iq2xs_grid;
+#endif
         W r;
         r.ls0 = bq2->scales[iqs / 2] & 0x0F;
         r.ls1 = bq2->scales[iqs / 2] >> 4;
@@ -1271,7 +1289,16 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
         const int qh = bq2->qh[iqs / 2];
         const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
         const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+        // RDNA3 (0.2.29 merge): the wave32 HIP branch below reads the grid straight from the global LUT, whatever STAGE_GRID
+        // says.  Upstream stages the IQ2 grids split into u32 halves and reads s_grid[...] in its STAGE_GRID branch; this
+        // repository's HIP sign path takes grid_pos as one uint2 and was never a staged reader, so with the pointer
+        // upstream nulls for STAGE_GRID it dereferenced null once 0.2.29 made the down kernel stage the IQ2 types too.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        (void) s_grid;
+        const uint2* grid_lut = (const uint2*) iq2s_grid;
+#else
         const uint2* grid_lut = STAGE_GRID ? nullptr : (const uint2*) iq2s_grid;
+#endif
         W r;
         r.ls0 = bq2->scales[iqs / 2] & 0x0F;
         r.ls1 = bq2->scales[iqs / 2] >> 4;
