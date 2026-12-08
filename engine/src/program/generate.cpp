@@ -14141,7 +14141,6 @@ int main(int argc, char** argv) {
                                      "keeping the pageable upload\n");
             }
         }
-        strata::core::Verifier ver;
         auto ver_own = std::make_unique<strata::core::Verifier>();
         strata::core::Verifier& ver = *ver_own;
         strata::core::VerifyHits vh;
