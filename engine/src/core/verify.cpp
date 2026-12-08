@@ -2112,7 +2112,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 err = "verify: tree PLE requires BF16 or native key and BF16 value projections";
                 return false;
             }
-            const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_;
             // The fixed-zero graph gate already requires a native dual gfx1100 pack. Keep the post-row
             // snapshots at the same addresses for both regular and deferred commits.
             static const bool ple_snap_env = [] {
