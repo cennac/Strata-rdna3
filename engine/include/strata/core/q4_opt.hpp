@@ -3,22 +3,60 @@
 // STRATA_Q4_OPT is defined by cmake/strata_geometry.cmake for the q4_lite shape only.  Every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...)
 // leaves it undefined and compiles the text it had before: the changes sit inside #ifdef STRATA_Q4_OPT, and `q4_opt_enabled()` is a constant false there.
 // In a q4_lite build STRATA_Q4_OPT=0 in the environment switches the changes off again (the unpatched engine's paths, for an A/B on the same binary).
+//
+// On HIP the fork arms the paths with -DSTRATA_HIP_Q4_OPT=ON (cmake; upstream 0.2.29 compiles the macro into every HIP q4_lite build instead) and serves
+// them on every card by default (RDNA3 b554: the dual RX 7900 XTX Qwen4 build), STRATA_Q4_OPT=0 switching them off.  Upstream 0.2.29 adds its STRATA_RDNA23
+// cards (RX 7900 XT / RX 6700 XT, rdna23_active(), strata/core/rdna23_opt.hpp) and, with -DSTRATA_HALO_Q4_BUILD=ON (off by default), the Strix Halo with
+// STRATA_HALO_Q4=1 (gfx1151, 40 CUs, integrated: strata/core/halo_q4.hpp); both are honoured here and keep upstream's refusal on every other card.  A
+// gfx1100 or any other card in a build without the fork's opt-in runs what a build without the macro ran.  STRATA_HALO_Q4_EXACT=1 keeps the bitwise parts
+// only (the 256 x 8 router on the logits rounds its weights differently from router_top10: q4_router_fast is false there).
 #pragma once
 
 #include <cstdlib>
 
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#include "strata/core/rdna23_opt.hpp"
+#if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
+#include "strata/core/halo_q4.hpp"
+#endif
+#endif
+
 namespace strata::core {
 
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT)
 inline bool q4_opt_enabled() {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    static const bool env_off = [] {
+        const char* v = std::getenv("STRATA_Q4_OPT");
+        return v != nullptr && v[0] == '0';
+    }();
+    if (env_off) return false;
+    if (strata::core::rdna23_active()) return true;   // upstream 0.2.29: the RX 7900 XT / RX 6700 XT bundle (STRATA_RDNA23=1)
+#if defined(STRATA_HALO_Q4_BUILD)
+    return strata::core::halo_q4_active();   // the Strix Halo build: upstream's gate (STRATA_HALO_Q4=1 on a gfx1151); a build without STRATA_HALO_Q4_BUILD never asks
+#else
+    return true;   // the fork's opt-in HIP build (-DSTRATA_HIP_Q4_OPT=ON): every card takes the paths, STRATA_Q4_OPT=0 turns them off (b554)
+#endif
+#else
     static const bool on = [] { const char* v = std::getenv("STRATA_Q4_OPT"); return v == nullptr || v[0] != '0'; }();
     return on;
+#endif
 }
 #else
 constexpr bool q4_opt_enabled() { return false; }
 #endif
 
-/// The Qwen4-35B-A3B router handles 256 experts and selects eight.
+/// a q4_lite speed-up that does not round exactly as the path it replaces (upstream 0.2.29): on CUDA and the fork's opt-in HIP builds whenever
+/// q4_opt_enabled() (as before); in the HIP Strix Halo build not under STRATA_HALO_Q4_EXACT=1
+#if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
+inline bool q4_opt_lossy() { return q4_opt_enabled() && !halo_q4_exact(); }
+#else
+inline bool q4_opt_lossy() { return q4_opt_enabled(); }
+#endif
+
+/// The Qwen4-35B-A3B router handles 256 experts and selects eight (the fused router and plan kernels exist for this shape only).  The fork keeps the
+/// target / draft split of b554 (STRATA_Q4_FAST_ROUTER, STRATA_Q4_FAST_DRAFT_ROUTER; upstream 0.2.29 has one gate here).  The router on the logits
+/// picks the same experts as router_top10 but its weights are within fp32 rounding of it: a lossy part.
 inline bool q4_router_fast(long long n_expert, long long k, bool draft = false) {
 #ifdef STRATA_Q4_OPT
     static const bool target_on = [] {
@@ -29,7 +67,7 @@ inline bool q4_router_fast(long long n_expert, long long k, bool draft = false) 
         const char* value = std::getenv("STRATA_Q4_FAST_DRAFT_ROUTER");
         return value == nullptr ? target_on : value[0] != '0';
     }();
-    return (draft ? draft_on : target_on) && q4_opt_enabled() && n_expert == 256 && k == 8;
+    return (draft ? draft_on : target_on) && q4_opt_lossy() && n_expert == 256 && k == 8;
 #else
     (void)n_expert;
     (void)k;
