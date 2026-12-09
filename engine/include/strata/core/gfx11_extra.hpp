@@ -44,9 +44,10 @@ inline constexpr bool gfx11_q4_lite_shape() {
 
 /// Bitwise-exact prompt and decode switches for discrete RDNA3 (gfx1100 / gfx1101 / gfx1102).
 /// Note: STRATA_SH_STREAM is intentionally omitted on discrete RDNA3 (avoiding WDDM multi-stream submission overhead on Windows).
-/// Qwen4-35B-A3B leaves STRATA_ATTN_LANECELL out of the table (it stays by name): with lane-cell scoring the batch window's
-/// attention runs one chunk launch per query row (qsa_decode_attn_batch_rows), 19..32% slower than the row kernel at 8 query
-/// heads a KV head on an RX 7900 XTX; the scores are the same either way (rdna3/benchmarks/2026-12-07-qwen4-dual-rdna3.md).
+/// Qwen4-35B-A3B leaves STRATA_ATTN_LANECELL out of the table (it stays by name): it buys nothing there. With lane-cell scoring
+/// the batch window's attention goes through qsa_decode_attn_batch, one launch per query row; with the 0.2.29 kernel that was
+/// 20..31% slower than the row kernel at 8 query heads a KV head on an RX 7900 XTX, with upstream PR #9012's kernel it is level.
+/// The scores are the same either way (rdna3/benchmarks/2026-12-10-qwen4-dual-lanecell.md).
 inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env(
     const char* gcn_arch, bool defaults026, bool windows) {
     std::vector<std::pair<std::string, std::string>> t;
