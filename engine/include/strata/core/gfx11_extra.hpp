@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 
 namespace strata::core {
@@ -36,8 +37,17 @@ inline bool gfx11_wmma_defaults_disabled(bool defaults026) noexcept {
     return woff != nullptr && woff[0] == '0';
 }
 
+/// The Qwen4-35B-A3B shape (q4_lite): hidden 2048, 16 query heads over 2 KV heads (8 a KV head).
+inline constexpr bool gfx11_q4_lite_shape() {
+    return kCompiledGeometry.n_embd == 2048 && kCompiledGeometry.n_head == 16 && kCompiledGeometry.n_head_kv == 2;
+}
+
 /// Bitwise-exact prompt and decode switches for discrete RDNA3 (gfx1100 / gfx1101 / gfx1102).
 /// Note: STRATA_SH_STREAM is intentionally omitted on discrete RDNA3 (avoiding WDDM multi-stream submission overhead on Windows).
+/// Qwen4-35B-A3B leaves STRATA_ATTN_LANECELL out of the table (it stays by name): it buys nothing there. With lane-cell scoring
+/// the batch window's attention goes through qsa_decode_attn_batch, one launch per query row; with the 0.2.29 kernel that was
+/// 20..31% slower than the row kernel at 8 query heads a KV head on an RX 7900 XTX, with upstream PR #9012's kernel it is level.
+/// The scores are the same either way (rdna3/benchmarks/2026-12-10-qwen4-dual-lanecell.md).
 inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env(
     const char* gcn_arch, bool defaults026, bool windows) {
     std::vector<std::pair<std::string, std::string>> t;
@@ -71,6 +81,10 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_GR_Q32_G", "2"},
         {"STRATA_GR_Q8_PFS", "1"},
     };
+    if (gfx11_q4_lite_shape()) {
+        for (auto it = t.begin(); it != t.end(); ++it)
+            if (it->first == "STRATA_ATTN_LANECELL") { t.erase(it); break; }
+    }
     if (windows) {
         // Helper thread launches the verify window while the main thread serves CPU doorbells (prevents WDDM first-window launch stalls),
         // and PAL SDMA enables async DMA copy engines on Windows WDDM so H2D expert transfers overlap compute waves.

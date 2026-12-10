@@ -39,6 +39,16 @@ tok/s for Chinese and 106.90 / 166.35 tok/s for Python (one request / two
 requests combined). See the [dual-card benchmark](benchmarks/2026-12-06-qwen4-dual-mtp.md)
 and its [K2 template](dual-qwen4-k2.template.json).
 
+The fork also builds this path itself: the main engine with
+`-DSTRATA_GEOMETRY=q4_lite -DSTRATA_HIP_Q4_OPT=ON` (engine 0.1.77) is faster than
+the released engine, and its gfx11 default table leaves `STRATA_ATTN_LANECELL`
+out, which v0.2.29 still enables for this shape. These builds default to the
+lossy fast router (`STRATA_Q4_FAST_ROUTER=0` gives reference routing). The
+measurements, the run configuration and a known intermittent error at batch
+admission (with the default table switched off) are in the
+[lane-cell record](benchmarks/2026-12-10-qwen4-dual-lanecell.md); a template of
+its own is not published yet.
+
 The previous main version, v0.2.27, uses engine 0.1.74.2. The migration, the
 interleaved comparisons against v0.2.24 and v0.2.25 and the stage profile are
 recorded in the [v0.2.27 benchmark](benchmarks/2026-12-05-v0227-iq3s.md); the
