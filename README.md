@@ -68,6 +68,17 @@ Qwen3.8-Flash-Next IQ3_S，每个请求输出 1,024 token，同一组频率和�
 
 这个引擎一次只处理一个请求，两个并发请求依次服务，合计速度与单请求相近。优化版在这个引擎上只有一处改动：RDNA3 上默认打开图。上游的 HIP 构建默认关图，依据是 RDNA4 上开图更慢；而推测解码的验证窗口只能通过图启动，所以官方 AMD 版的草稿层加载了却从不使用。拆开看，不带草稿层时开图本身快 6% 左右，其余来自草稿层。优化版的输出与官方发行版逐字相同。用 v0.2.27 源码自建、不作改动的原版与官方发行版处在同一水平，快 1.6%–1.8%。不自己编译的话，给官方发行版设 `STRATA_Q4_GRAPH=1` 也能让草稿层工作，但这次实测是 94.65 / 108.25 tok/s，比源码构建慢约 10%。[基准记录](rdna3/benchmarks/2026-12-05-qwen4-35b-a3b.md)
 
+同一个主引擎按 `q4_lite` 形状构建之后（`-DSTRATA_GEOMETRY=q4_lite -DSTRATA_HIP_Q4_OPT=ON`，引擎 0.1.77），GGUF 权重也能在一张卡上放下全部专家并使用 DFlash2 草稿器。同一张白金卡（测试时机器上只接了这一张 XTX），公开提示，贪心、不带惩罚项（`bench.py --presence-penalty 0`），每请求输出 1,024 token，单请求，各配置独立加载两到三次取中位，单位 tok/s：
+
+| 配置（同一个二进制、同一份 UD-Q4_K_M 权重） | 中文 | 代码 | 7,891 个输入 token 之后 | 32,587 个输入 token 之后 |
+|---|---:|---:|---:|---:|
+| MTP K2，专家缓存由引擎自定 | 93.1 | 98.2 | 未测 | 未测 |
+| DFlash2，专家缓存由引擎自定 | 122.8 | 154.8 | 未测 | 未测 |
+| DFlash2 + Flash-Next 开关集 + 专家全驻留 | 205.0 | 275.7 | 242.9 | 236.8 |
+| 公开模板原样：再加 `STRATA_HC_Q8=0`、`STRATA_GDN_CHUNKED=1` 和 160k 草稿词表 | **208.65** | **321.05** | **313.35** | **305.0** |
+
+最后一行是 [single-qwen4-dflash2.template.json](rdna3/single-qwen4-dflash2.template.json) 的内容，没有针对这台机器做任何绑定；对第一行 +124% / +227%，32K 输入的预填充是 3,737 tok/s。各行不在同一个窗口里测，这张表与上面那张也不可比（引擎构建、权重、草稿器都不同）。百题测评：第三行 79/100，最后一行 75/100，同一份权重上的 MTP K2 参照 78/100；100 题分辨不出 ±3 分，最后一行的两个开关会改数值路径。现役服务没有换到这个配置。[基准记录](rdna3/benchmarks/2026-12-11-qwen4-single-dflash2.md)
+
 双卡 GGUF 路径使用官方 HIP 主引擎 0.1.74，22/18 分层、两组流水线 MTP K2。实测中文单路 / 双路合计为 97.60 / 145.55 tok/s，Python 为 106.90 / 166.35 tok/s。测试用权重为 UD-Q4_K_XL。[双卡基准与配置](rdna3/benchmarks/2026-12-06-qwen4-dual-mtp.md)
 
 ### 测试机器
@@ -84,11 +95,11 @@ v0.2.29 优化版在两张卡上各通过稠密投影、MMVQ、GDN、MMVF、路�
 
 本机的 IQ3_S 服务从 2026-12-06 起运行上一版 v0.2.28 b553：服务配置只换了可执行文件和部署元数据。换完后同一窗口里新旧二进制按同一服务配置对比，新一版逐轮配对 +1.2% / −1.7% / +1.9% / +3.3%（中文单路、中文双并发、代码单路、代码双并发），是同一速度水平。v0.2.29 优化版是同一水平、百题多 2 分，尚未切到服务上。
 
-Qwen4-35B-A3B 的单卡 Balanced 优化版只改了图的默认值，在四路公开提示、两轮上的贪心输出与官方发行版逐字相同；这个模型没有跑百题测评，也没有测采样路径。
+Qwen4-35B-A3B 的单卡 Balanced 优化版只改了图的默认值，在四路公开提示、两轮上的贪心输出与官方发行版逐字相同；这个档位没有跑百题测评，也没有测采样路径。GGUF 单卡路径（UD-Q4_K_M，DFlash2 草稿器）跑了百题测评：不带那两个开关的配置 79/100，公开模板的配置 75/100，同一份权重上的 MTP K2 参照 78/100；100 题分辨不出 ±3 分。它的 Flash-Next 开关是原样搬到 Qwen4 形状的，没有在这个形状上重做逐位校验；采样路径同样没有测。
 
 ### 构建、运行与复测
 
-RDNA3 的改动说明、公开运行模板和历史实验见 [RDNA3 notes](rdna3/README.md)，每个版本的实测与合入依据见 [CHANGELOG](rdna3/CHANGELOG.md)。复测入口：[build.py](rdna3/build.py) 构建，[configure.py](rdna3/configure.py) 把模板里的路径占位符填成本机路径，[bench.py](rdna3/bench.py) 是公开提示的请求脚本。Qwen4-35B-A3B 用同一棵源码树构建单卡引擎（`cmake -S engine/src/q4lite -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH=gfx1100`），运行方式见它的基准记录。
+RDNA3 的改动说明、公开运行模板和历史实验见 [RDNA3 notes](rdna3/README.md)，每个版本的实测与合入依据见 [CHANGELOG](rdna3/CHANGELOG.md)。复测入口：[build.py](rdna3/build.py) 构建，[configure.py](rdna3/configure.py) 把模板里的路径占位符填成本机路径，[bench.py](rdna3/bench.py) 是公开提示的请求脚本。Qwen4-35B-A3B 用同一棵源码树构建单卡引擎（`cmake -S engine/src/q4lite -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH=gfx1100`），运行方式见它的基准记录。单卡 Qwen4 的 DFlash2 配置另有一份[模板](rdna3/single-qwen4-dflash2.template.json)，`configure.py` 还不处理它，占位符要手工填写。
 
 早期的 0.1.43 基线保留在 [v0.1.43-rdna3.1](https://github.com/cennac/Strata-rdna3/tree/v0.1.43-rdna3.1)。下面的安装章节介绍的是上游 Strata 的发行版。
 

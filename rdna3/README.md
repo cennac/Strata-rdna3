@@ -49,6 +49,27 @@ admission (with the default table switched off) are in the
 [lane-cell record](benchmarks/2026-12-10-qwen4-dual-lanecell.md); a template of
 its own is not published yet.
 
+The `q4_lite` build of the main engine (engine 0.1.77) also runs Qwen4 GGUF
+weights on one card with the DFlash2 drafter. On one RX 7900 XTX with
+UD-Q4_K_M, every expert resident (10,240 slots, 256 per layer), an 8-token
+window at 0.35 confidence, the Flash-Next switch set plus `STRATA_HC_Q8=0`
+and `STRATA_GDN_CHUNKED=1`, and a 160k draft vocabulary, the
+[single-card DFlash2 template](single-qwen4-dflash2.template.json) run as
+written measures 208.65 / 321.05 tok/s for Chinese and code (one request,
+greedy, no presence penalty) and 313.35 / 305.0 after 7,891 / 32,587 input
+tokens, two loads each. MTP K2 on the same weights and binary gives
+93.1 / 98.2, so this is +124% / +227%. Without the two switches and the
+160k vocabulary the same configuration gives 205.0 / 275.7 (242.9 / 236.8).
+The 100-item suite scores 79 without the two switches and 75 with them,
+against 78 for the MTP K2 reference; 100 items cannot resolve three points.
+No engine code changed, and the serving configuration was not switched.
+The [single-card DFlash2 record](benchmarks/2026-12-11-qwen4-single-dflash2.md)
+has the step-by-step measurements; the main finding is that the experts have
+to be fully resident, because the ones that do not fit are computed by the
+CPU pool and sit in a few layers. The template's placeholders
+(`@ENGINE_DIR@`, `@RUN_DIR@`, `@MODEL_DIR@`, `@PLE_GGUF@`, `@DRAFT_VOCAB@`,
+`@DFLASH2_PACK@`, `@ROCM_DIR@`) are not wired into `configure.py` yet.
+
 The previous main version, v0.2.27, uses engine 0.1.74.2. The migration, the
 interleaved comparisons against v0.2.24 and v0.2.25 and the stage profile are
 recorded in the [v0.2.27 benchmark](benchmarks/2026-12-05-v0227-iq3s.md); the
