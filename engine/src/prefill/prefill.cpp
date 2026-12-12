@@ -4255,8 +4255,10 @@ static bool pf_hc_alloc_only() {
     return on;
 }
 // STRATA_PF_HC_EXPAND_CHECK=N (a diagnostic of STRATA_PF_HC_EXPAND): the first N hyper-connection projections, then every 401st,
-// also run by the REQ8 path (the rows expanded inside the GEMM call, as without the switch) into a second buffer; the expanded
-// rows are compared with the int8 rows' own arithmetic and the two products with each other, bit for bit.  One line a projection.
+// are taken apart: the product the expanded path left in its own buffer is kept, the expanded-path GEMM runs twice more into two
+// fresh buffers, and the REQ8 path (the rows expanded inside the GEMM call, as without the switch) once into a third; the expanded
+// rows are compared with the int8 rows' own arithmetic and the products with each other, bit for bit.  Every copy ends in pinned
+// memory and is waited for.  One line a projection.
 bool hc_expand_check(Gemm& gm, const core::WeightRef* orig, const core::WeightRef* expanded, const uint16_t* X, const float* Y,
                      int64_t T, int64_t N, const std::string& name, std::string& err, int64_t ldy, const uint16_t* X_lo, int64_t ldx,
                      void* stream, bool xf16) {
@@ -4267,25 +4269,39 @@ bool hc_expand_check(Gemm& gm, const core::WeightRef* orig, const core::WeightRe
     else if (seen % 401 != 0) return true;
     if (orig->q8_scale == nullptr || expanded->q8_scale != nullptr || expanded->data == orig->data) return true;
     const size_t n = (size_t) expanded->elements, tn = (size_t) T * (size_t) N;
-    float* y2 = nullptr;
-    if (cudaMalloc(&y2, tn * 4) != cudaSuccess) {
+    if (tn > (4u << 20)) return true;   // a long chunk: three more products of it would not fit beside the model
+    void* stage = nullptr;
+    float *ya = nullptr, *yb = nullptr, *yc = nullptr;
+    if (cudaHostAlloc(&stage, std::max(tn * 4, n * 2), cudaHostAllocDefault) != cudaSuccess || cudaMalloc(&ya, tn * 4) != cudaSuccess ||
+        cudaMalloc(&yb, tn * 4) != cudaSuccess || cudaMalloc(&yc, tn * 4) != cudaSuccess) {
         (void) cudaGetLastError();
-        std::fprintf(stderr, "strata: STRATA_PF_HC_EXPAND_CHECK %s: no second buffer of %zu values; not compared\n", name.c_str(), tn);
+        std::fprintf(stderr, "strata: STRATA_PF_HC_EXPAND_CHECK %s: the buffers of %zu values did not fit; not compared\n", name.c_str(), tn);
+        if (stage) cudaFreeHost(stage);
+        if (ya) cudaFree(ya);
+        if (yb) cudaFree(yb);
+        if (yc) cudaFree(yc);
         return true;
     }
+    int bad_calls = 0;
+    auto grab = [&](const void* from, size_t bytes, void* to) {   // the stream's work done, then out through the pinned buffer
+        bad_calls += cudaMemcpyAsync(stage, from, bytes, cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess;
+        bad_calls += cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess;
+        std::memcpy(to, stage, bytes);
+    };
     std::vector<uint16_t> wx(n);
     std::vector<int8_t> q(n);
-    std::vector<float> sc(n / 32), a(tn), b(tn);
-    cudaMemcpyAsync(wx.data(), expanded->data, n * 2, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
-    cudaMemcpyAsync(q.data(), orig->data, n, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
-    cudaMemcpyAsync(sc.data(), orig->q8_scale, sc.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
-    const bool ok = bf16_proj(gm, orig, X, y2, T, name, err, ldy, X_lo, ldx, stream, xf16);
-    cudaMemcpyAsync(a.data(), Y, tn * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
-    if (ok) cudaMemcpyAsync(b.data(), y2, tn * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
-    cudaStreamSynchronize((cudaStream_t) stream);
+    std::vector<float> sc(n / 32), y0(tn), a(tn), b(tn), c(tn);
+    grab(expanded->data, n * 2, wx.data());
+    grab(orig->data, n, q.data());
+    grab(orig->q8_scale, sc.size() * 4, sc.data());
+    grab(Y, tn * 4, y0.data());
+    bool ok = bf16_proj(gm, expanded, X, ya, T, name, err, ldy, X_lo, ldx, stream, xf16);
+    if (ok) { grab(ya, tn * 4, a.data()); ok = bf16_proj(gm, expanded, X, yc, T, name, err, ldy, X_lo, ldx, stream, xf16); }
+    if (ok) { grab(yc, tn * 4, c.data()); ok = bf16_proj(gm, orig, X, yb, T, name, err, ldy, X_lo, ldx, stream, xf16); }
+    if (ok) grab(yb, tn * 4, b.data());
     if (ok) {
-        size_t rows = 0, vals = 0;
-        double max_abs = 0.0, max_ref = 0.0;
+        size_t rows = 0, in_place = 0, again = 0, vals = 0;
+        double max_abs = 0.0, max_a = 0.0, max_b = 0.0;
         for (size_t i = 0; i < n; ++i) {   // hc_q8_bf16_kernel's arithmetic: the scale of the block of 32 times the code, to bf16, ties to even
             const float v = sc[i / 32] * (float) q[i];
             uint32_t t;
@@ -4294,15 +4310,23 @@ bool hc_expand_check(Gemm& gm, const core::WeightRef* orig, const core::WeightRe
             rows += (uint16_t) (t >> 16) != wx[i];
         }
         for (size_t i = 0; i < tn; ++i) {
+            in_place += y0[i] != a[i];
+            again += a[i] != c[i];
             vals += a[i] != b[i];
             max_abs = std::max(max_abs, (double) std::fabs(a[i] - b[i]));
-            max_ref = std::max(max_ref, (double) std::fabs(b[i]));
+            max_a = std::max(max_a, (double) std::fabs(a[i]));
+            max_b = std::max(max_b, (double) std::fabs(b[i]));
         }
-        std::fprintf(stderr, "strata: STRATA_PF_HC_EXPAND_CHECK %s T %lld N %lld (expanded rows at %p): rows differing %zu of %zu; "
-                             "products differing %zu of %zu, max |diff| %.3e (max |value| %.3e)\n",
-                     name.c_str(), (long long) T, (long long) N, (const void*) expanded->data, rows, n, vals, tn, max_abs, max_ref);
+        std::fprintf(stderr, "strata: STRATA_PF_HC_EXPAND_CHECK %s T %lld N %lld (expanded rows at %p, own buffer %p): rows differing %zu of %zu; "
+                             "in its own buffer vs again %zu differ; again vs again %zu; expanded vs REQ8 path %zu of %zu differ, "
+                             "max |diff| %.3e (max |expanded| %.3e, max |REQ8| %.3e)%s\n",
+                     name.c_str(), (long long) T, (long long) N, (const void*) expanded->data, (const void*) Y, rows, n, in_place, again, vals, tn,
+                     max_abs, max_a, max_b, bad_calls ? " (a copy or the wait failed)" : "");
     }
-    cudaFree(y2);
+    cudaFreeHost(stage);
+    cudaFree(ya);
+    cudaFree(yb);
+    cudaFree(yc);
     return ok;
 }
 
