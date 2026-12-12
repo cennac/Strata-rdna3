@@ -9,6 +9,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
+#include "strata/kernels/native_mmvq.hpp"   // native_q8_0_inplace_enabled, native_q8_0_is_inplace
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
@@ -844,6 +845,13 @@ bool rdna_q40_head(const void* w, const void* xq, float* y, int n_in, int n_out,
     return true;
 }
 
+// The fork's STRATA_Q8_INPLACE=1 repacks a dense Q8_0 matrix in place (a qs plane and a scale plane); the Q8_0 readers below
+// take the block layout (Q80), so they decline such a weight and the caller keeps its own path (W15: without this the fused
+// projections of STRATA_XTX_FUSE & 8 and & 64 read garbage and the first decode window's logits were not finite).
+static bool q8_in_block_layout(const void* w) {
+    return !native_q8_0_inplace_enabled() || !native_q8_0_is_inplace(w);
+}
+
 bool rdna_q80_seg_mmvq(const void* const* w, float* const* y, const int* n_out, int nseg, const void* xq, int n_in, int ncols,
                        void* stream) {
     if (!rdna_q6k_enabled() || nseg < 1 || nseg > 3 || ncols < 1 || ncols > 8 || n_in <= 0 || (n_in % 256) != 0) return false;
@@ -852,7 +860,7 @@ bool rdna_q80_seg_mmvq(const void* const* w, float* const* y, const int* n_out, 
     int n[3] = {0, 0, 0};
     long long total = 0;
     for (int i = 0; i < nseg; ++i) {
-        if (w[i] == nullptr || y[i] == nullptr || n_out[i] <= 0) return false;
+        if (w[i] == nullptr || y[i] == nullptr || n_out[i] <= 0 || !q8_in_block_layout(w[i])) return false;
         wb[i] = static_cast<const Q80*>(w[i]); yb[i] = y[i]; n[i] = n_out[i];
         total += n_out[i];
     }
@@ -873,7 +881,8 @@ bool rdna_route_shared(const float* x, int n_in, const uint16_t* w_router, float
                        float* sg, const void* xq, const void* w_gate, const void* w_up, float* gate, float* up, int n_ff, int ncols,
                        void* stream) {
     if (!rdna_q6k_enabled() || ncols < 1 || ncols > 8 || n_in <= 0 || (n_in % 256) != 0 || n_expert < 1 || n_ff < 1 ||
-        (((uintptr_t) x & 15u) | ((uintptr_t) w_router & 7u) | ((uintptr_t) w_gate_inp & 7u)) != 0)
+        (((uintptr_t) x & 15u) | ((uintptr_t) w_router & 7u) | ((uintptr_t) w_gate_inp & 7u)) != 0 ||
+        !q8_in_block_layout(w_gate) || !q8_in_block_layout(w_up))
         return false;
     const unsigned blocks = (unsigned) ((n_expert + 1 + 2 * n_ff + 7) / 8);
     cudaStream_t s = (cudaStream_t) stream;
@@ -900,7 +909,7 @@ bool rdna_seg_mix(const uint16_t* const* bw, float* const* by, const int* bn, in
         m.b[i] = bw[i]; m.yb[i] = by[i]; m.nb[i] = bn[i]; total += bn[i];
     }
     for (int i = 0; i < nq8; ++i) {
-        if (w[i] == nullptr || y[i] == nullptr || n_out[i] <= 0) return false;
+        if (w[i] == nullptr || y[i] == nullptr || n_out[i] <= 0 || !q8_in_block_layout(w[i])) return false;
         m.w[i] = static_cast<const Q80*>(w[i]); m.y[i] = y[i]; m.n[i] = n_out[i]; total += n_out[i];
     }
     m.x = x; m.xq = static_cast<const Q81*>(xq); m.dt = dt; m.sa = ssm_a; m.n_in = n_in; m.epi = dt != nullptr ? 1 : 0;
@@ -916,7 +925,7 @@ bool rdna_seg_mix(const uint16_t* const* bw, float* const* by, const int* bn, in
 }
 
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!rdna_q6k_enabled() || ncols < 1 || ncols > 7 || (n_in % 32) != 0 || n_out <= 0) return false;
+    if (!rdna_q6k_enabled() || ncols < 1 || ncols > 7 || (n_in % 32) != 0 || n_out <= 0 || !q8_in_block_layout(w)) return false;
     const auto* wb = static_cast<const Q80*>(w);
     const auto* x = static_cast<const Q81*>(xq);
     const unsigned blocks = (unsigned) ((n_out + 7) / 8);
