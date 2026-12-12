@@ -4247,6 +4247,64 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     if (transient_w) gm.set_bf16_nocache(false);
     return true;
 }
+// STRATA_PF_HC_EXPAND_ALLOC=1 (a control of STRATA_PF_HC_EXPAND): the two scratch matrices are allocated and the rows are
+// expanded into them as with the switch, but the projections keep the REQ8 path's own rows (only the allocations and two unused
+// kernels a half differ from the run without the switch)
+static bool pf_hc_alloc_only() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_PF_HC_EXPAND_ALLOC"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+// STRATA_PF_HC_EXPAND_CHECK=N (a diagnostic of STRATA_PF_HC_EXPAND): the first N hyper-connection projections, then every 401st,
+// also run by the REQ8 path (the rows expanded inside the GEMM call, as without the switch) into a second buffer; the expanded
+// rows are compared with the int8 rows' own arithmetic and the two products with each other, bit for bit.  One line a projection.
+bool hc_expand_check(Gemm& gm, const core::WeightRef* orig, const core::WeightRef* expanded, const uint16_t* X, const float* Y,
+                     int64_t T, int64_t N, const std::string& name, std::string& err, int64_t ldy, const uint16_t* X_lo, int64_t ldx,
+                     void* stream, bool xf16) {
+    static int left = [] { const char* e = std::getenv("STRATA_PF_HC_EXPAND_CHECK"); return e ? std::atoi(e) : 0; }();
+    static int64_t seen = 0;
+    ++seen;
+    if (left > 0) --left;
+    else if (seen % 401 != 0) return true;
+    if (orig->q8_scale == nullptr || expanded->q8_scale != nullptr || expanded->data == orig->data) return true;
+    const size_t n = (size_t) expanded->elements, tn = (size_t) T * (size_t) N;
+    float* y2 = nullptr;
+    if (cudaMalloc(&y2, tn * 4) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata: STRATA_PF_HC_EXPAND_CHECK %s: no second buffer of %zu values; not compared\n", name.c_str(), tn);
+        return true;
+    }
+    std::vector<uint16_t> wx(n);
+    std::vector<int8_t> q(n);
+    std::vector<float> sc(n / 32), a(tn), b(tn);
+    cudaMemcpyAsync(wx.data(), expanded->data, n * 2, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    cudaMemcpyAsync(q.data(), orig->data, n, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    cudaMemcpyAsync(sc.data(), orig->q8_scale, sc.size() * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    const bool ok = bf16_proj(gm, orig, X, y2, T, name, err, ldy, X_lo, ldx, stream, xf16);
+    cudaMemcpyAsync(a.data(), Y, tn * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    if (ok) cudaMemcpyAsync(b.data(), y2, tn * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    cudaStreamSynchronize((cudaStream_t) stream);
+    if (ok) {
+        size_t rows = 0, vals = 0;
+        double max_abs = 0.0, max_ref = 0.0;
+        for (size_t i = 0; i < n; ++i) {   // hc_q8_bf16_kernel's arithmetic: the scale of the block of 32 times the code, to bf16, ties to even
+            const float v = sc[i / 32] * (float) q[i];
+            uint32_t t;
+            std::memcpy(&t, &v, 4);
+            t += 0x7fffu + ((t >> 16) & 1u);
+            rows += (uint16_t) (t >> 16) != wx[i];
+        }
+        for (size_t i = 0; i < tn; ++i) {
+            vals += a[i] != b[i];
+            max_abs = std::max(max_abs, (double) std::fabs(a[i] - b[i]));
+            max_ref = std::max(max_ref, (double) std::fabs(b[i]));
+        }
+        std::fprintf(stderr, "strata: STRATA_PF_HC_EXPAND_CHECK %s T %lld N %lld (expanded rows at %p): rows differing %zu of %zu; "
+                             "products differing %zu of %zu, max |diff| %.3e (max |value| %.3e)\n",
+                     name.c_str(), (long long) T, (long long) N, (const void*) expanded->data, rows, n, vals, tn, max_abs, max_ref);
+    }
+    cudaFree(y2);
+    return ok;
+}
 
 }  // namespace
 
@@ -5516,6 +5574,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // down, STRATA_PF_HCDOWN, STRATA_HC_UPMIX) and re-expands the rows inside every GEMM call; expand the down and up rows
                 // once per half into two scratch matrices instead, and run the BF16 paths on them (decode keeps its int8 rows)
                 core::WeightRef wd_x, wu_x;
+                const core::WeightRef* const wd_o = wd;
+                const core::WeightRef* const wu_o = wu;
                 if (pf_hc_expand() && wd->q8_scale != nullptr && wu->q8_scale != nullptr && wd->data && wu->data) {
                     // one pair of scratch matrices a device, as bf16_proj's: a layer split runs this read on each card's own stream
                     int xdev = 0;
@@ -5538,7 +5598,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         dst[i]->data = xs[xdev][i];
                         dst[i]->q8_scale = nullptr;
                     }
-                    if (ok_x) { wd = &wd_x; wu = &wu_x; }
+                    if (ok_x && !pf_hc_alloc_only()) { wd = &wd_x; wu = &wu_x; }
                     else (void) cudaGetLastError();
                 }
                 pt.mark(kPfHc, cs);
@@ -5571,6 +5631,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     hcd = true;
                 }
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (wd == &wd_x && !hc_expand_check(m.gemm, wd_o, wd, m.xn16, m.lo, T, LR, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16))
+                    return false;
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
                 // On half == 0 (GDN / QSA) without a looped adapter or DFlash2 hidden-state tap on this layer, every
@@ -5619,6 +5681,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                if (wu == &wu_x && !hc_expand_check(m.gemm, wu_o, wu, m.lo16, m.gated, T, D, su, err, 0, m.lo16_lo, 0, m.cs, false)) return false;
                 pt.mark(kPfHcInj, cs);
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
