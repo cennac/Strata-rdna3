@@ -61,21 +61,32 @@
     "@ROCM_DIR@/lib/llvm/lib"
   ],
   "env": {
+    "GPU_MAX_HW_QUEUES": "8",
     "STRATA_BATCH_SELF_COMMIT": "0",
     "STRATA_COMBINE_CPU": "1",
     "STRATA_EXPDEC": "0",
     "STRATA_FUSE_CONVAB": "1",
     "STRATA_FUSE_WAIT": "1",
+    "STRATA_GDN_CHUNKED": "1",
     "STRATA_GR_FUSED": "1",
     "STRATA_GR_INJ_UP": "1",
     "STRATA_GR_RDNA": "1",
     "STRATA_GR_RDNA_A8": "1",
     "STRATA_GR_RDNA_Q8": "1",
     "STRATA_GU_SWIGLU": "1",
+    "STRATA_HC_Q8": "0",
     "STRATA_HC_REQ8": "1",
+    "STRATA_HIP_WMMA": "1",
     "STRATA_HYBRID_WINDOWS": "1",
     "STRATA_MTP_STAGE0": "1",
+    "STRATA_NO_ARENA_THP": "1",
+    "STRATA_PA_PAIR": "1",
     "STRATA_PEER_TRANSPORT": "host",
+    "STRATA_PF_COMBINE16": "1",
+    "STRATA_PF_HCDOWN": "1",
+    "STRATA_PF_HC_EXPAND": "1",
+    "STRATA_PF_SG_DOT": "1",
+    "STRATA_PF_SMALL16": "1",
     "STRATA_PIPED_MTP": "2",
     "STRATA_POOL_DEP": "1",
     "STRATA_PW_WITH_BATCH": "1",
@@ -87,17 +98,15 @@
     "STRATA_SPEC_COST": "1",
     "STRATA_VERIFY_QDEDUP": "1",
     "STRATA_WAIT_FUSE": "1",
-    "STRATA_HC_Q8": "0",
-    "STRATA_GDN_CHUNKED": "1",
-    "GPU_MAX_HW_QUEUES": "8",
-    "STRATA_NO_ARENA_THP": "1"
+    "STRATA_WMMA_GEMM": "1",
+    "STRATA_XTX_FUSE": "402560"
   },
   "log": "@RUN_DIR@/qwen4-dflash2-engine.log",
   "deployment": {
     "framework": "Strata",
-    "version": "0.2.29",
-    "engine_version": "0.1.77",
-    "optimization": "one RX 7900 XTX, DFlash2 drafter, every expert resident, 160k draft vocabulary",
-    "revision": "qwen4-single-dflash2-20261211"
+    "version": "0.2.30",
+    "engine_version": "0.1.79",
+    "optimization": "one RX 7900 XTX, DFlash2 drafter, every expert resident, 160k draft vocabulary, the prompt and decode switch sets",
+    "revision": "qwen4-single-dflash2-20261214"
   }
 }

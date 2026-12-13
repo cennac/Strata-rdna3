@@ -57,7 +57,13 @@ and `STRATA_GDN_CHUNKED=1`, and a 160k draft vocabulary, the
 [single-card DFlash2 template](single-qwen4-dflash2.template.json) run as
 written measures 208.65 / 321.05 tok/s for Chinese and code (one request,
 greedy, no presence penalty) and 313.35 / 305.0 after 7,891 / 32,587 input
-tokens, two loads each. MTP K2 on the same weights and binary gives
+tokens, two loads each. Since 2026-12-14 the template also carries the prompt
+and decode switch sets (nine more variables, none of the earlier ones changed);
+run as written on the v0.2.30 build (engine 0.1.79) it measures 213.10 / 330.40 and
+336.90 / 298.35, with upstream v0.2.30 as released at 128.25 / 177.65 / 165.30 / 160.70
+in the same window (the stock engine starts only with `--vram-reserve-mib 1900`).
+The prompt switches change the numerics: 80/100 on the v9 bank, where the earlier
+template scored 75/100. MTP K2 on the same weights and binary gives
 93.1 / 98.2, so this is +124% / +227%. Without the two switches and the
 160k vocabulary the same configuration gives 205.0 / 275.7 (242.9 / 236.8).
 The 100-item suite scores 79 without the two switches and 75 with them,
