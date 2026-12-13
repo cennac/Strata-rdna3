@@ -61,7 +61,13 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/q4s_expert.hpp"
+#else
+#include "strata/kernels/iq_kernels.hpp"
+#endif
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -293,7 +299,7 @@ void down(const Layer&, void*) {}
 // hands over, draft_kv declines (the MTP hook reads the window's rows itself).
 namespace strata::metal_engine {
 bool window_ensure(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int64_t max_cells, std::string& err);
-bool prompt_taps(const std::vector<int>& layers, int64_t first_pos, const std::function<bool(const float*, int64_t, int64_t, std::string&)>& cb, std::string& err);   // dflash2.inc
+bool prompt_taps(const std::vector<int>& layers, int64_t first_pos, const std::function<bool(const float*, int64_t, int64_t, std::string&)>& cb, std::string& err, bool block_input = false);   // dflash2.inc
 bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* const* embd_rows,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
 }  // namespace strata::metal_engine
@@ -1019,7 +1025,7 @@ inline bool pf_dm16() {
 }
 // STRATA_PF_SG_DOT (CUDA opt-in =1, default 0): vectorized BF16 dot-product kernel for shared-expert scalar gate m.sg.
 inline bool pf_sg_dot() {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // also on HIP
     static const bool on = [] {
         const char* e = std::getenv("STRATA_PF_SG_DOT");
         return e != nullptr && e[0] != '\0' && e[0] != '0';
@@ -2311,8 +2317,32 @@ const MmqPlan& mmq_plan() {
     last_plan = &plan;
     return *last_plan;
 }
+#if defined(STRATA_HAVE_Q4S)
+bool layer_is_q4s(const strata::kernels::cpu::ExpertLayout& lay, int64_t l) {
+    return lay.native && l >= 0 && (size_t) l < lay.fmt.size() &&
+           lay.fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s &&
+           lay.fmt[(size_t) l].d_type == strata::core::kNativeTypeQ4s;
+}
+bool layers_any_q4s() {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (lay.sk) return true;
+    for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l)
+        if (layer_is_q4s(lay, (int64_t) l)) return true;
+    return false;
+}
+bool layers_all_q4s() {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || lay.fmt.empty()) return false;
+    for (size_t l = 0; l < lay.fmt.size(); ++l)
+        if (!layer_is_q4s(lay, (int64_t) l)) return false;
+    return true;
+}
+// the FP16 buffers (Xs, Hh): the FP16 path's, or pf_wmma's activations and down input (not needed when every layer is Q4S)
+bool fp16_bufs(const MmqPlan& mp) { return (mp.fallback && !layers_all_q4s()) || pf_wmma(); }
+#else
 // the FP16 buffers (Xs, Hh): the FP16 path's, or pf_wmma's activations and down input
 bool fp16_bufs(const MmqPlan& mp) { return mp.fallback || pf_wmma(); }
+#endif
 // OWN-I8: does a layer of this layout take the int8 expert groups on this device (the class rule or STRATA_EXPERT_I8=1, and the formats)?  A build without MMQ
 // has no MMQ buffers when no layer takes the fused kernels (mmq_plan().any is false); the int8 groups need one row table of theirs (the identity ids_identity),
 // which carve and bytes_needed then take on their own.
@@ -2403,7 +2433,11 @@ uint64_t hc_set_bytes(size_t T, bool f16_io) {
 // MMQ in the same buffers, so each keeps MMQ's size for stream_all_min() - 1 tokens.  `src`: the layout streams experts
 // (Prefill::init got an ExpertSource; without one no chunk takes the streamed walk, so no chunk is fused).
 bool fused_layout(size_t T, bool src) {
+#if defined(STRATA_HAVE_Q4S)
+    return src && !layers_any_q4s() && fused_ring() && mmq_plan().any && ring_slots(T) > STAGE && (int64_t) T >= stream_all_min();
+#else
     return src && fused_ring() && mmq_plan().any && ring_slots(T) > STAGE && (int64_t) T >= stream_all_min();
+#endif
 }
 // The MoE buffers MMQ and the fused path share: GU and H in floats, Xq and Hq in bytes.  Without `fused` (the
 // default): MMQ's, for T tokens.
@@ -2501,9 +2535,19 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
         a.take<uint8_t>(mb.hq, ok);
         a.take<float>(T * K, ok); a.take<float>(T * K, ok); a.take<float>(MMQ_GROUP * 4, ok);
         a.take<float>(T * K, ok);
+#if defined(STRATA_HAVE_Q4S)
+        // APR / Q4S: the rotated copy of `mixed` (carve's m.Xr) - it must be counted here too, or the MoE
+        // set outgrows the region `carve` sizes from this, and `init` fails with "do not fit" at any chunk
+        if (strata::kernels::cpu::hadamard_spec().any() || layers_any_q4s()) a.take<float>(T * N, ok);
+    } else if (layers_any_q4s()) {
+        // Q4S (.strata): float hidden scratch H (mb.h floats) + FWHT-128 rotated input Xr (T * N floats)
+        a.take<float>(mb.h, ok);
+        a.take<float>(T * N, ok);
+#else
         // APR: the rotated copy of `mixed` for the MMQ path (carve's m.Xr) - it must be counted here too, or the MoE
         // set outgrows the region `carve` sizes from this, and `init` fails with "do not fit" at any chunk
         if (strata::kernels::cpu::hadamard_spec().any()) a.take<float>(T * N, ok);
+#endif
     }
     return a.used;
 }
@@ -2615,6 +2659,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
     }
     cudaGetDevice(&m.device);
+#if defined(STRATA_HAVE_Q4S)
+    if (layers_any_q4s() && !strata::kernels::q4s_init(m.device)) {
+        err = "prefill: Q4S device table initialization failed";
+        return false;
+    }
+#endif
     if (stage_le_ < 0) stage_le_ = g.n_layers;
     if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
         err = "prefill: the stage's layer range is wrong";
@@ -3030,8 +3080,18 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.Xscale = c.take<float>(T * K, ok); m.Hscale = c.take<float>(T * K, ok);
             m.grp_tail = c.take<float>(MMQ_GROUP * 4, ok);
             m.row_sd = c.take<float>(T * K, ok);
+#if defined(STRATA_HAVE_Q4S)
+            // APR / Q4S: the rotated expert input
+            m.Xr = (strata::kernels::cpu::hadamard_spec().any() || layers_any_q4s()) ? c.take<float>(T * N, ok) : nullptr;
+        } else if (layers_any_q4s()) {
+            // Q4S (.strata): float hidden scratch H (mb.h floats) + FWHT-128 rotated input Xr (T * N floats)
+            m.H = c.take<float>(mb.h, ok);
+            m.H_bytes = mb.h * sizeof(float);
+            m.Xr = c.take<float>(T * N, ok);
+#else
             // APR: the rotated expert input (only for Hadamard-folded packs)
             m.Xr = strata::kernels::cpu::hadamard_spec().any() ? c.take<float>(T * N, ok) : nullptr;
+#endif
         }
         if (hcr) {   // STRATA_PF_HC_REGION: place lo/lo16/gated at region start and xn16 at region end (dead post-MoE
                      // tail m.Xq/m.H/m.Hq) so fused moe_combine+gr_write_norm_rs writes xn16 disjoint from Dm/w/slot_dev/shared/sg
@@ -4204,6 +4264,15 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+constexpr bool kPfHipBuild = true;
+#else
+constexpr bool kPfHipBuild = false;
+#endif
+static bool pf_hc_expand() {   // see the hyper-connection read
+    static const bool on = [] { const char* e = std::getenv("STRATA_PF_HC_EXPAND"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
@@ -4237,6 +4306,88 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     if (X_lo) gm.bf16(X_lo, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 1.0f);
     if (transient_w) gm.set_bf16_nocache(false);
     return true;
+}
+// STRATA_PF_HC_EXPAND_ALLOC=1 (a control of STRATA_PF_HC_EXPAND): the two scratch matrices are allocated and the rows are
+// expanded into them as with the switch, but the projections keep the REQ8 path's own rows (only the allocations and two unused
+// kernels a half differ from the run without the switch)
+static bool pf_hc_alloc_only() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_PF_HC_EXPAND_ALLOC"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+// STRATA_PF_HC_EXPAND_CHECK=N (a diagnostic of STRATA_PF_HC_EXPAND): the first N hyper-connection projections, then every 401st,
+// are taken apart: the product the expanded path left in its own buffer is kept, the expanded-path GEMM runs twice more into two
+// fresh buffers, and the REQ8 path (the rows expanded inside the GEMM call, as without the switch) once into a third; the expanded
+// rows are compared with the int8 rows' own arithmetic and the products with each other, bit for bit.  Every copy ends in pinned
+// memory and is waited for.  One line a projection.
+bool hc_expand_check(Gemm& gm, const core::WeightRef* orig, const core::WeightRef* expanded, const uint16_t* X, const float* Y,
+                     int64_t T, int64_t N, const std::string& name, std::string& err, int64_t ldy, const uint16_t* X_lo, int64_t ldx,
+                     void* stream, bool xf16) {
+    static int left = [] { const char* e = std::getenv("STRATA_PF_HC_EXPAND_CHECK"); return e ? std::atoi(e) : 0; }();
+    static int64_t seen = 0;
+    ++seen;
+    if (left > 0) --left;
+    else if (seen % 401 != 0) return true;
+    if (orig->q8_scale == nullptr || expanded->q8_scale != nullptr || expanded->data == orig->data) return true;
+    const size_t n = (size_t) expanded->elements, tn = (size_t) T * (size_t) N;
+    if (tn > (4u << 20)) return true;   // a long chunk: three more products of it would not fit beside the model
+    void* stage = nullptr;
+    float *ya = nullptr, *yb = nullptr, *yc = nullptr;
+    if (cudaHostAlloc(&stage, std::max(tn * 4, n * 2), cudaHostAllocDefault) != cudaSuccess || cudaMalloc(&ya, tn * 4) != cudaSuccess ||
+        cudaMalloc(&yb, tn * 4) != cudaSuccess || cudaMalloc(&yc, tn * 4) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata: STRATA_PF_HC_EXPAND_CHECK %s: the buffers of %zu values did not fit; not compared\n", name.c_str(), tn);
+        if (stage) cudaFreeHost(stage);
+        if (ya) cudaFree(ya);
+        if (yb) cudaFree(yb);
+        if (yc) cudaFree(yc);
+        return true;
+    }
+    int bad_calls = 0;
+    auto grab = [&](const void* from, size_t bytes, void* to) {   // the stream's work done, then out through the pinned buffer
+        bad_calls += cudaMemcpyAsync(stage, from, bytes, cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess;
+        bad_calls += cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess;
+        std::memcpy(to, stage, bytes);
+    };
+    std::vector<uint16_t> wx(n);
+    std::vector<int8_t> q(n);
+    std::vector<float> sc(n / 32), y0(tn), a(tn), b(tn), c(tn);
+    grab(expanded->data, n * 2, wx.data());
+    grab(orig->data, n, q.data());
+    grab(orig->q8_scale, sc.size() * 4, sc.data());
+    grab(Y, tn * 4, y0.data());
+    bool ok = bf16_proj(gm, expanded, X, ya, T, name, err, ldy, X_lo, ldx, stream, xf16);
+    if (ok) { grab(ya, tn * 4, a.data()); ok = bf16_proj(gm, expanded, X, yc, T, name, err, ldy, X_lo, ldx, stream, xf16); }
+    if (ok) { grab(yc, tn * 4, c.data()); ok = bf16_proj(gm, orig, X, yb, T, name, err, ldy, X_lo, ldx, stream, xf16); }
+    if (ok) grab(yb, tn * 4, b.data());
+    if (ok) {
+        size_t rows = 0, in_place = 0, again = 0, vals = 0;
+        double max_abs = 0.0, max_a = 0.0, max_b = 0.0;
+        for (size_t i = 0; i < n; ++i) {   // hc_q8_bf16_kernel's arithmetic: the scale of the block of 32 times the code, to bf16, ties to even
+            const float v = sc[i / 32] * (float) q[i];
+            uint32_t t;
+            std::memcpy(&t, &v, 4);
+            t += 0x7fffu + ((t >> 16) & 1u);
+            rows += (uint16_t) (t >> 16) != wx[i];
+        }
+        for (size_t i = 0; i < tn; ++i) {
+            in_place += y0[i] != a[i];
+            again += a[i] != c[i];
+            vals += a[i] != b[i];
+            max_abs = std::max(max_abs, (double) std::fabs(a[i] - b[i]));
+            max_a = std::max(max_a, (double) std::fabs(a[i]));
+            max_b = std::max(max_b, (double) std::fabs(b[i]));
+        }
+        std::fprintf(stderr, "strata: STRATA_PF_HC_EXPAND_CHECK %s T %lld N %lld (expanded rows at %p, own buffer %p): rows differing %zu of %zu; "
+                             "in its own buffer vs again %zu differ; again vs again %zu; expanded vs REQ8 path %zu of %zu differ, "
+                             "max |diff| %.3e (max |expanded| %.3e, max |REQ8| %.3e)%s\n",
+                     name.c_str(), (long long) T, (long long) N, (const void*) expanded->data, (const void*) Y, rows, n, in_place, again, vals, tn,
+                     max_abs, max_a, max_b, bad_calls ? " (a copy or the wait failed)" : "");
+    }
+    cudaFreeHost(stage);
+    cudaFree(ya);
+    cudaFree(yb);
+    cudaFree(yc);
+    return ok;
 }
 
 }  // namespace
@@ -4948,7 +5099,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const PeerPrefill::PsEntry& en = P.pseq[P.p_issued];
                 const size_t sl = P.p_issued % (size_t) P.RP;
                 if (P.plive[sl]) cudaStreamWaitEvent(P.s_cp, P.pused[sl], 0);
+#if defined(STRATA_HAVE_Q4S)
+                cudaMemcpyAsync(P.pstage[sl], en.blob, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(en.l, en.e),
+#else
                 cudaMemcpyAsync(P.pstage[sl], en.blob, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(en.l),
+#endif
                                 cudaMemcpyHostToDevice, P.s_cp);
                 cudaEventRecord(P.pcopied[sl], P.s_cp);
                 P.plive[sl] = 1;
@@ -5023,7 +5178,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const uint8_t* b = nullptr;
                     if (m.src->transient(l, e)) {   // CS-T: copied by the source into the stager's buffer
                         job = (int) js.size();
+#if defined(STRATA_HAVE_Q4S)
+                        js.push_back({nullptr, (size_t) lay0.blob_bytes(l, e), m.src, (int32_t) l, e});
+#else
                         js.push_back({nullptr, (size_t) lay0.blob_bytes(l), m.src, (int32_t) l, e});
+#endif
                     } else {
                         b = m.src->blob_stable(l, e);
                         if (!b) { err = "prefill: expert source has no blob"; return false; }
@@ -5038,7 +5197,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         if (!m.src->pinned(l, e)) {
                             job = (int) js.size();
+#if defined(STRATA_HAVE_Q4S)
+                            js.push_back({b, (size_t) lay0.blob_bytes(l, e)});
+#else
                             js.push_back({b, (size_t) lay0.blob_bytes(l)});
+#endif
                         }
                     }
                     seq.push_back({(int32_t) l, e, b, job});
@@ -5065,7 +5228,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const StreamEntry& en = seq[issued];
                 const int sl = (int) (issued % (size_t) m.ring);
                 const auto th = Clock::now();
+#if defined(STRATA_HAVE_Q4S)
+                const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
+#else
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+#endif
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                 if (en.job < 0) {
                     cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
@@ -5177,7 +5344,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         [&](size_t idx, int sl) {   // the copy of the loop below, unchanged
                             const StreamEntry& en = seq[idx];
                             const auto th = Clock::now();
+#if defined(STRATA_HAVE_Q4S)
+                            const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
+#else
                             const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+#endif
                             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                             if (en.job < 0) {
                                 cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
@@ -5215,7 +5386,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
                     const auto th = Clock::now();
+#if defined(STRATA_HAVE_Q4S)
+                    const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
+#else
                     const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+#endif
                     if (m.stage_live[sl]) {
                         // Both this slot and the previous one must have been released in THIS walk (idx - 1 >= ring: the
                         // previous slot's event of an earlier walk could be re-recorded by this walk's first flush), and
@@ -5396,7 +5571,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
                     uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f((size_t) nb * N / 2) : nullptr;
                     const float* emb = m.ple_emb + s0 * N;
-                    if (pw.key_bf16 != nullptr) {
+                    // STRATA_PF_SMALL16: both BF16 projections on the FP16 WMMA GEMM (an FP16 image of the embeddings)
+                    bool ple16 = false;
+                    if (pw.key_bf16 != nullptr && pw.value_bf16 != nullptr && e16_lo == nullptr) {
+                        to_f16(emb, e16, nb * N, m.cs);
+                        const uint16_t* wk[1] = {pw.key_bf16};
+                        const int64_t nk[1] = {HD};
+                        const uint16_t* wv[1] = {pw.value_bf16};
+                        const int64_t nv[1] = {N};
+                        ple16 = m.gemm.bf16w_small16(e16, wk, nk, 1, key, nb, N, 0) && m.gemm.bf16w_small16(e16, wv, nv, 1, val, nb, N, 0);
+                    }
+                    if (ple16) {
+                    } else if (pw.key_bf16 != nullptr) {
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
                         m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
                         if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
@@ -5405,8 +5591,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
                     }
-                    m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
-                    if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
+                    if (!ple16) {
+                        m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+                        if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
+                    }
                     try {
                         strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
                                                                   gate, (int) nb, m.cs);
@@ -5456,8 +5644,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
 #endif
             for (int half = 0; half < 2; ++half) {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // also on HIP (STRATA_PF_COMBINE16)
                 bool moe_combine_deferred = false;
+                bool moe_combine_dm16 = false;
 #endif
                 if (kva_moe_only && half == 1) {
                     // KVA moe-skip: the attention half wrote its output into R; this layer's MoE half has no consumer
@@ -5489,6 +5678,37 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wd_q8.data || !wu_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
                     wd = &wd_q8; wu = &wu_q8;
                 }
+                // STRATA_PF_HC_EXPAND=1: STRATA_HC_REQ8 keeps only int8 rows, which shuts this read's fast paths (the exact-order
+                // down, STRATA_PF_HCDOWN, STRATA_HC_UPMIX) and re-expands the rows inside every GEMM call; expand the down and up rows
+                // once per half into two scratch matrices instead, and run the BF16 paths on them (decode keeps its int8 rows)
+                core::WeightRef wd_x, wu_x;
+                const core::WeightRef* const wd_o = wd;
+                const core::WeightRef* const wu_o = wu;
+                if (pf_hc_expand() && wd->q8_scale != nullptr && wu->q8_scale != nullptr && wd->data && wu->data) {
+                    // one pair of scratch matrices a device, as bf16_proj's: a layer split runs this read on each card's own stream
+                    int xdev = 0;
+                    if (cudaGetDevice(&xdev) != cudaSuccess || xdev < 0 || xdev >= 64) xdev = -1;
+                    static uint16_t* xs[64][2] = {};
+                    static int64_t xcap[64][2] = {};
+                    const core::WeightRef* src[2] = {wd, wu};
+                    core::WeightRef* dst[2] = {&wd_x, &wu_x};
+                    bool ok_x = xdev >= 0;
+                    for (int i = 0; i < 2 && ok_x; ++i) {
+                        const int64_t n = (int64_t) src[i]->elements;
+                        if (xcap[xdev][i] < n) {
+                            if (xs[xdev][i]) { cudaStreamSynchronize(m.cs); cudaFree(xs[xdev][i]); }
+                            xs[xdev][i] = nullptr; xcap[xdev][i] = 0;
+                            if (cudaMalloc((void**) &xs[xdev][i], (size_t) n * 2) != cudaSuccess) { xs[xdev][i] = nullptr; ok_x = false; break; }
+                            xcap[xdev][i] = n;
+                        }
+                        strata::kernels::hc_q8_to_bf16(src[i]->data, src[i]->q8_scale, xs[xdev][i], (long long) n, m.cs);
+                        *dst[i] = *src[i];
+                        dst[i]->data = xs[xdev][i];
+                        dst[i]->q8_scale = nullptr;
+                    }
+                    if (ok_x && !pf_hc_alloc_only()) { wd = &wd_x; wu = &wu_x; }
+                    else (void) cudaGetLastError();
+                }
                 pt.mark(kPfHc, cs);
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
                 const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
@@ -5519,6 +5739,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     hcd = true;
                 }
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (wd == &wd_x && !hc_expand_check(m.gemm, wd_o, wd, m.xn16, m.lo, T, LR, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16))
+                    return false;
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
                 // On half == 0 (GDN / QSA) without a looped adapter or DFlash2 hidden-state tap on this layer, every
@@ -5567,6 +5789,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                if (wu == &wu_x && !hc_expand_check(m.gemm, wu_o, wu, m.lo16, m.gated, T, D, su, err, 0, m.lo16_lo, 0, m.cs, false)) return false;
                 pt.mark(kPfHcInj, cs);
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
@@ -5651,11 +5874,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (loop_on && (!kva_state_only || kva_gdn_norm))
                         strata::kernels::loop_lora_add(m.mixed, (int) N, m.z, (int) ZV, pass, l, strata::kernels::LoopTarget::kGdnZ, (int) T, m.cs);
 #endif
-                    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    // STRATA_PF_SMALL16: alpha and beta (adjacent in m.ab) as one FP16 WMMA GEMM on the FP16 image
+                    bool ab16 = false;
+                    if (!m.mixed_bf_lo && m.mixed_h && !wa->q8_scale && !wb->q8_scale && wa->data && wb->data && wa->kind == core::WeightKind::Bf16InF32 && wb->kind == core::WeightKind::Bf16InF32 && wa->ne0 == N && wb->ne0 == N && wa->ne1 == HV && wb->ne1 == HV) {
+                        const uint16_t* w2[2] = {(const uint16_t*) wa->data, (const uint16_t*) wb->data};
+                        const int64_t n2[2] = {HV, HV};
+                        ab16 = m.gemm.bf16w_small16(m.mixed_h, w2, n2, 2, m.ab, T, N, 2 * HV);
+                    }
+                    if (!ab16 && !bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnA, (int) T, m.cs);
 #endif
-                    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    if (!ab16 && !bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab + HV, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnB, (int) T, m.cs);
 #endif
@@ -5731,8 +5961,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
 #endif
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
-                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!(!m.mixed_bf_lo && m.mixed_h && !wik->q8_scale && wik->data && wik->kind == core::WeightKind::Bf16InF32 && wik->ne0 == N && [&] { const uint16_t* w1[1] = {(const uint16_t*) wik->data}; const int64_t n1[1] = {wik->ne1}; return m.gemm.bf16w_small16(m.mixed_h, w1, n1, 1, m.idx_raw, T, N, 0); }()) && !bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!kva_state_only && !(!m.mixed_bf_lo && m.mixed_h && !wiq->q8_scale && wiq->data && wiq->kind == core::WeightKind::Bf16InF32 && wiq->ne0 == N && [&] { const uint16_t* w1[1] = {(const uint16_t*) wiq->data}; const int64_t n1[1] = {wiq->ne1}; return m.gemm.bf16w_small16(m.mixed_h, w1, n1, 1, m.q_idx, T, N, 0); }()) && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     pt.mark(kPfQsaPrep, cs);
                     if (qsa_fuse_nr()) {
                         rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
@@ -6085,7 +6315,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wsd = need(v, "ffn_down_shexp.weight", err);
                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                     pt.mark(kPfRouter, cs);
-                    if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!(!m.mixed_bf_lo && m.mixed_h && !wr->q8_scale && wr->data && wr->kind == core::WeightKind::Bf16InF32 && wr->ne0 == N && [&] { const uint16_t* w1[1] = {(const uint16_t*) wr->data}; const int64_t n1[1] = {wr->ne1}; return m.gemm.bf16w_small16(m.mixed_h, w1, n1, 1, m.logits, T, N, 0); }()) && !bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
 #endif
@@ -6155,7 +6385,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     auto shared_expert = [&]() -> bool {
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         bool sg_done = false;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // also on HIP
                         if (pf_sg_dot() && !m.mixed_bf_lo && !m.f16_io && wgi->data && wgi->ne0 == N && wgi->ne1 <= 1)
                             sg_done = bf16_dot_rows(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, m.cs);
 #endif
@@ -6193,9 +6423,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // APR (prism.hadamard): folded gate/up take H (s * x), folded down H (s * h), on the FP16 and MMQ
                     // paths and on the multi-GPU prompt paths (the peer, the layer split's helper: MMQ); the fused
                     // kernels do not rotate (and have no trellis types), so a folded layer takes MMQ instead
+#if defined(STRATA_HAVE_Q4S)
+                    const bool q4s_l = layer_is_q4s(lay, l);
+                    const bool had_gu = lay.native && lay.fmt[(size_t) l].had_gu;
+                    const bool had_d = lay.native && lay.fmt[(size_t) l].had_d;
+                    const bool use_mmq = !q4s_l && mmq_plan().any && mmq_plan().layer[(size_t) l];
+#else
                     const bool had_gu = lay.native && lay.fmt[(size_t) l].had_gu;
                     const bool had_d = lay.native && lay.fmt[(size_t) l].had_d;
                     const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
+#endif
                     // STRATA_EXPERT_NIBBLE=1: a layer whose gate/up experts are 4-bit codes in their slots is gathered
                     // for MMQ as the GGUF blocks rebuilt from them (core::nibble::gather_gguf); every other expert path
                     // reads GGUF blocks in the slot, so it stops there instead (never a wrong answer)
@@ -6250,6 +6487,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // that reads on_cpu: declared first, so the future (which waits for the thread) goes first
                     std::vector<char> on_cpu;
                     std::vector<const uint8_t*> cpu_blob;   // the CPU experts' blobs, taken on this thread (the source is not thread-safe)
+#if defined(STRATA_HAVE_Q4S)
+                    std::vector<const strata::core::Q4sBlobHeader*> cpu_q4s;   // Q4S: per-expert 256-B headers, taken on this thread
+#endif
                     double cpu_ms = 0;                    // the thread's time (the measured share)
                     std::future<bool> cpu_fut;
                     bool cpu_x_async = false;
@@ -6582,8 +6822,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (peer_takes(e)) continue;
                                 ++nstream;
                                 // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
+#if defined(STRATA_HAVE_Q4S)
+                                // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages, or Q4S zero-copy body)
+                                if (c <= cpu_share_nt() && (q4s_l ? (m.src->q4s_header(l, e) != nullptr)
+                                                                  : (m.src->pinned(l, e) || !m.src->transient(l, e))))
+#else
                                 // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages)
                                 if (c <= cpu_share_nt() && (m.src->pinned(l, e) || !m.src->transient(l, e)))
+#endif
                                     cand.emplace_back(c, e);
                             }
                             std::sort(cand.begin(), cand.end());
@@ -6596,6 +6842,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             for (size_t i = 0; i < cand.size() && n_cpu < (int64_t) take; ++i) {
                                 const int32_t e = cand[i].second;
                                 if (rows_cpu + cand[i].first > share_rows_max()) break;   // (only a wide group, STRATA_PREFILL_CPU_SHARE_NT, gets near it)
+#if defined(STRATA_HAVE_Q4S)
+                                const uint8_t* b = q4s_l ? m.src->q4s_body(l, e) : m.src->blob_stable(l, e);
+                                const strata::core::Q4sBlobHeader* qh = q4s_l ? m.src->q4s_header(l, e) : nullptr;
+                                if (b == nullptr || (q4s_l && qh == nullptr)) continue;
+                                if (on_cpu.empty()) {
+                                    on_cpu.assign((size_t) m.g->n_expert, 0);
+                                    cpu_blob.assign((size_t) m.g->n_expert, nullptr);
+                                    if (q4s_l) cpu_q4s.assign((size_t) m.g->n_expert, nullptr);
+                                }
+                                on_cpu[(size_t) e] = 1;
+                                cpu_blob[(size_t) e] = b;
+                                if (q4s_l) cpu_q4s[(size_t) e] = qh;
+#else
                                 const uint8_t* b = m.src->blob_stable(l, e);
                                 if (b == nullptr) continue;
                                 if (on_cpu.empty()) {
@@ -6604,6 +6863,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                                 on_cpu[(size_t) e] = 1;
                                 cpu_blob[(size_t) e] = b;
+#endif
                                 rows_cpu += cand[i].first;
                                 ++n_cpu;
                             }
@@ -6795,7 +7055,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (m.cpu_ev[0] == nullptr) { cudaEventCreate(&m.cpu_ev[0]); cudaEventCreate(&m.cpu_ev[1]); }
                                 cudaEventRecord(m.cpu_ev[0], m.cs);
                             }
+#if defined(STRATA_HAVE_Q4S)
+                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cpu_q4s, &cf, &cpu_ms, src_h, l, T, r0c, rows_cpu, cpu_x_async, q4s_l, this]() -> bool {
+#else
                             cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, rows_cpu, cpu_x_async, this]() -> bool {
+#endif
                                 const auto t0 = std::chrono::steady_clock::now();
                                 constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
                                 // a Q2_0 layer (gate/up on the pool's Q2_0 kernels): ActQ activations, as decode's
@@ -6806,7 +7070,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }();
                                 bool use_i8_cpu = false;
 #if defined(__x86_64__) || defined(_M_X64)
+#if defined(STRATA_HAVE_Q4S)
+                                use_i8_cpu = !q4s_l && strata::core::rdna23_cpu_active() && !no_i8_cpu && !q2 &&
+#else
                                 use_i8_cpu = strata::core::rdna23_cpu_active() && !no_i8_cpu && !q2 &&
+#endif
                                              cf.tail_off == 0 && !cf.had_gu && !cf.had_d &&
                                              strata::kernels::cpu::i8_cpu_avx512_supported(cf.gu_type, cf.d_type);
 #endif
@@ -6928,6 +7196,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         for (int r0j = 0; r0j < m.cnt[(size_t) e]; r0j += strata::kernels::cpu::MAXT) {
                                             strata::kernels::cpu::ExpertJobMulti j;
                                             j.blob = cpu_blob[(size_t) e];
+#if defined(STRATA_HAVE_Q4S)
+                                            j.q4s = q4s_l ? cpu_q4s[(size_t) e] : nullptr;
+#endif
                                             j.nt = std::min<int>(strata::kernels::cpu::MAXT, m.cnt[(size_t) e] - r0j);
                                             for (int r = 0; r < j.nt; ++r) {
                                                 const int64_t p = (int64_t) m.off[(size_t) e] + r0j + r;
@@ -7009,7 +7280,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool i8_peer_ok = on_peer.empty()
                                                     ? (!m.pp || (m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr))
                                                     : (m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr);
+#if defined(STRATA_HAVE_Q4S)
+                        if (lay.native && !q4s_l && strata::kernels::i8_order_allows(fused_l, fz_staged) && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) && i8_peer_ok &&
+#else
                         if (lay.native && strata::kernels::i8_order_allows(fused_l, fz_staged) && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) && i8_peer_ok &&
+#endif
                             m.group_cap == 0 && (!m.fused_bufs || !stream_all) && !lay.fmt[(size_t) l].tail_off && ws::mode() == 0 &&
                             !(m.cache && mmq_plan().direct[(size_t) l]) && i8_group_env && (!order.empty() || !order_peer.empty()) &&
                             (!strata::kernels::native_expert_i8_floor_gated() || strata::kernels::i8_chunk_default_allows(-1, true, true, (int64_t) T, stream_all_min())) &&   // the P100 class rule: from the stream floor up the unset default is the FP16 path (i8_expert_rule.hpp)
@@ -7245,6 +7520,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         } else if (i8_l) {
                             // (the int8 kernels read the tokens' q8_1 rows through src_dev: no per-row copy at all)
+#if defined(STRATA_HAVE_Q4S)
+                        } else if (q4s_l) {
+                            // Q4S (.strata): FWHT-128 once per token into m.Xr + FP16 hi+lo split for Tensor-Core prefill
+                            strata::kernels::q4s_fwht128(m.mixed, m.Xr, (int) T, (int) N, m.cs);
+                            strata::kernels::q4s_prefill_prep_x(m.Xr, (int) T, (int) N, m.cs);
+#endif
                         } else {
                             gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
                             // APR: Hadamard-folded gate/up take H (s * x); Xs is this layer's private gathered copy
@@ -7658,12 +7939,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
                             return v == nullptr || std::atoi(v) != 0;
                         }();
+#if defined(STRATA_HAVE_Q4S)
+                        const bool group_gather = group_env && stream_all && lay.native && ((use_mmq && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l || q4s_l);
+#else
                         const bool group_gather = group_env && stream_all && lay.native && ((use_mmq && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
+#endif
                         // The staged walk (a short prompt) groups too, resident and staged experts alike: its ring is
                         // then STAGE_GRP slots, two groups, and it stages no further ahead than the open group allows,
                         // so a group's staged slots stay unread-over until its flush (one wait on the last copy, one
                         // event releasing them all, as in the streamed walk).
+#if defined(STRATA_HAVE_Q4S)
+                        const bool group_resident = group_env && !stream_all && lay.native && (((use_mmq || fz_staged) && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l || q4s_l);
+#else
                         const bool group_resident = group_env && !stream_all && lay.native && (((use_mmq || fz_staged) && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
+#endif
                         const bool gg_now = group_gather || group_resident;
                         const int stage_n = group_resident ? STAGE_GRP : STAGE;
                         // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
@@ -7679,12 +7968,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (m.src->pinned(l, e)) continue;
                                 job_of[j] = (int) js.size();
                                 if (m.src->transient(l, e)) {   // CS-T: copied by the source
+#if defined(STRATA_HAVE_Q4S)
+                                    js.push_back({nullptr, (size_t) lay.blob_bytes(l, e), m.src, (int32_t) l, e});
+#else
                                     js.push_back({nullptr, (size_t) lay.blob_bytes(l), m.src, (int32_t) l, e});
+#endif
                                     continue;
                                 }
                                 const uint8_t* b = m.src->blob_stable(l, e);
                                 if (!b) { err = "prefill: expert source has no blob"; return false; }
+#if defined(STRATA_HAVE_Q4S)
+                                js.push_back({b, (size_t) lay.blob_bytes(l, e)});
+#else
                                 js.push_back({b, (size_t) lay.blob_bytes(l)});
+#endif
                             }
                             if (m.warmer) {
                                 std::vector<int64_t> cur;
@@ -7719,13 +8016,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (pinned) {
                                 // DMA straight from the page-locked arena: the copy stream only waits for the slot
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+#if defined(STRATA_HAVE_Q4S)
+                                cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l, e), cudaMemcpyHostToDevice, m.copy);
+#else
                                 cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+#endif
                                 ++stats_.experts_dma;
                             } else {
                                 // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
                                 const uint8_t* hb = m.stager->wait(job_of[j]);
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+#if defined(STRATA_HAVE_Q4S)
+                                cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l, e), cudaMemcpyHostToDevice, m.copy);
+#else
                                 cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+#endif
                                 m.stager->issued_one(job_of[j], m.copy);
                             }
                             cudaEventRecord(m.copied[sl], m.copy);
@@ -7748,6 +8053,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         int gg_nslots = 0;   // ring slots gathered by the next flush
                         size_t cur_entry = 0;   // the streamed walk: the entry compute() is given
                         strata::prefill::i8grp::Group g8;   // OWN-I8: the open group of the int8 kernels (i8_group.hpp), for a layer with i8_l
+#if defined(STRATA_HAVE_Q4S)
+                        // Q4S (.strata): open expert group flushed via q4s_prefill_grouped_host (CUDA sm_70+ FP16 hi+lo TC or 0-ULP scalar tile)
+                        struct Q4sGroup {
+                            enum { kMax = 64 };
+                            uint64_t ptr[kMax];
+                            int32_t start[kMax + 1];
+                            int n = 0;
+                            int64_t r0 = 0;
+                            uint32_t gu_mask = 0;
+                            uint32_t dn_mask = 0;
+                            bool open() const { return n > 0; }
+                            void reset() { n = 0; r0 = 0; gu_mask = 0; dn_mask = 0; }
+                            void add(const uint8_t* blob_dev, int64_t row_off, int32_t row_cnt,
+                                     const strata::core::Q4sExpertMeta* meta) {
+                                if (n == 0) {
+                                    r0 = row_off;
+                                    start[0] = 0;
+                                }
+                                ptr[n] = reinterpret_cast<uint64_t>(blob_dev);
+                                start[n + 1] = (int32_t) (row_off - r0 + row_cnt);
+                                if (meta != nullptr) {
+                                    gu_mask |= (1u << meta->gu_code);
+                                    dn_mask |= (1u << meta->dn_code);
+                                }
+                                ++n;
+                            }
+                        } q4g;
+#endif
                         // P4-SMALL (fz_staged): the open group's expert pointers and the layer's native geometry
                         // The layer's tables are built once (fused::group_bounds over every routed expert's rows, below); the experts then
                         // launch in batches: the open batch (fz_b, local experts [fz_j0, ..)) closes at kMaxBatch experts, at MMQ_GROUP experts
@@ -7770,12 +8103,36 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // `zero`: the MMQ tail zeroed after the gathered experts (the group's last flush); a direct
                         // group's tail is zeroed by prep_group
                         auto flush = [&](size_t zero) {
+#if defined(STRATA_HAVE_Q4S)
+                            if (q4s_l ? !q4g.open() : (i8_l ? !g8.open() : gg.n <= gg.first)) return;
+#else
                             if (i8_l ? !g8.open() : gg.n <= gg.first) return;
+#endif
                             const auto& f = lay.fmt[(size_t) l];
                             if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
                                 pt.mark(kPfWaitCopy, cs);
                                 wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1]);
                                 pt.mark(kPfDequant, cs);
+#if defined(STRATA_HAVE_Q4S)
+                            }
+                            if (q4s_l) {
+                                pt.mark(kPfGemmGU, cs);
+                                const int nr = q4g.start[q4g.n];
+                                if (nr > 0) {
+                                    strata::kernels::q4s_prefill_grouped_host(
+                                        q4g.ptr, q4g.start, nullptr, m.src_dev + q4g.r0,
+                                        q4g.n, nr, (int) T, m.Xr, m.GU, m.H, m.Dm + q4g.r0 * N,
+                                        (int) N, (int) kFF, m.cs, q4g.gu_mask, q4g.dn_mask, /*prep_x=*/false);
+                                }
+                                if (gg_nslots > 0) {
+                                    const int rel = gg_slots[gg_nslots - 1];
+                                    cudaEventRecord(m.used[rel], m.cs);
+                                    for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
+                                }
+                                gg_nslots = 0;
+                                q4g.reset();
+                                return;
+#endif
                             }
                             if (i8_l) {
                                 // OWN-I8 (i8_group.hpp): the open group's experts [g8.first, g8.n) run here as one launch pair on native_expert_i8, each read
@@ -7854,6 +8211,42 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 : "the MMQ group buffers are not the blob's [gate | up] and down");
 #endif
                             pt.mark(kPfDequant, cs);
+#if defined(STRATA_HAVE_Q4S)
+                            if (q4s_l) {
+                                if (q4g.open() && (int64_t) m.off[(size_t) e] != q4g.r0 + q4g.start[q4g.n]) {
+                                    if (gg_now) flush(0);
+                                    else { q4g.reset(); gg_nslots = 0; }
+                                }
+                                q4g.add(blob_dev, (int64_t) m.off[(size_t) e], m.cnt[(size_t) e], lay.q4s_meta_of(l, e));
+                                if (slot >= 0) {
+                                    if (gg_now) {
+                                        gg_ents[gg_nslots] = cur_entry;
+                                        gg_slots[gg_nslots++] = slot;
+                                    } else {
+                                        gg_slots[0] = slot;
+                                        gg_nslots = 1;
+                                    }
+                                }
+                                if (!gg_now) {
+                                    pt.mark(kPfGemmGU, cs);
+                                    const int nr = q4g.start[q4g.n];
+                                    if (nr > 0) {
+                                        strata::kernels::q4s_prefill_grouped_host(
+                                            q4g.ptr, q4g.start, nullptr, m.src_dev + q4g.r0,
+                                            q4g.n, nr, (int) T, m.Xr, m.GU, m.H, m.Dm + q4g.r0 * N,
+                                            (int) N, (int) kFF, m.cs, q4g.gu_mask, q4g.dn_mask, /*prep_x=*/false);
+                                    }
+                                    if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                    gg_nslots = 0;
+                                    q4g.reset();
+                                    return true;
+                                }
+                                if (q4g.n >= Q4sGroup::kMax || gg_nslots >= MMQ_GROUP || j + 1 == order.size()) {
+                                    flush(0);
+                                }
+                                return true;
+                            }
+#endif
                             if (fz_staged) {   // P4-SMALL: the batch's experts where they are; its two products and SwiGLU at its last expert
                                 fz_b.blob[j - fz_j0] = blob_dev;
                                 if (slot >= 0) { gg_ents[gg_nslots] = cur_entry; gg_slots[gg_nslots++] = slot; }
@@ -8285,7 +8678,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
                     const bool row_sd_on = use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off;
                     bool combine_deferred = false;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // also on HIP (STRATA_PF_COMBINE16)
                     {
 #ifdef STRATA_WITH_LOOP
                         const bool next_ex_m = (sidx + 1 < loop_plan.size());
@@ -8313,7 +8706,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * K * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
-                        combine_deferred = !peer_now && !dbg_nan && !dual_coda_m && !row_sd_on && !dm16_used &&
+                        combine_deferred = !peer_now && !dbg_nan && !dual_coda_m && !row_sd_on && (!dm16_used || (kPfHipBuild && rows_cpu == 0)) &&
                                            !m.xn16_lo && xn16_safe && pf_fuse_combine_write_on() && T >= 64 && fuse_m;
                     }
 #endif
@@ -8341,10 +8734,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // (fused: GU and H hold the grouping tables and int8 rows, not floats)
                         // (the CPU's rows, the last rows_cpu of GU and H, are never written by the GPU: not checked)
                         const int64_t gpu_rows = T * K - rows_cpu;
+#if defined(STRATA_HAVE_Q4S)
+                        const int64_t bgu = fused_l || fz_staged_l || q4s_l || m.group_cap > 0 ? 0 : bad(m.GU, gpu_rows * kFF2),
+                                      bdm = dm16_used ? 0 : bad(m.Dm, T * K * N),
+                                      bbo = bad(m.bo, T * N), bsh = bad(m.shared, T * N), bsg = bad(m.sg, T), bw = bad(m.w, T * K);
+                        const int64_t bh = m.H && !fused_l && !fz_staged_l && !q4s_l && m.group_cap == 0 ? bad(m.H, gpu_rows * kFF) : -1;   // (group scratch: the last range's rows)
+#else
                         const int64_t bgu = fused_l || fz_staged_l || m.group_cap > 0 ? 0 : bad(m.GU, gpu_rows * kFF2),
                                       bdm = dm16_used ? 0 : bad(m.Dm, T * K * N),
                                       bbo = bad(m.bo, T * N), bsh = bad(m.shared, T * N), bsg = bad(m.sg, T), bw = bad(m.w, T * K);
                         const int64_t bh = m.H && !fused_l && !fz_staged_l && m.group_cap == 0 ? bad(m.H, gpu_rows * kFF) : -1;   // (group scratch: the last range's rows)
+#endif
                         static int64_t reported = -1;
                         if ((bgu || bdm || bbo || bsh || bsg || bw || bh > 0) && reported != stats_.chunks) {
                             reported = stats_.chunks;
@@ -8355,8 +8755,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::fprintf(stderr, "strata dbg: layer %lld: non-finite shared %lld sg %lld w %lld\n", (long long) l, (long long) bsh, (long long) bsg, (long long) bw);
                         }
                     }
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // also on HIP (STRATA_PF_COMBINE16)
                     moe_combine_deferred = combine_deferred;
+                    moe_combine_dm16 = combine_deferred && dm16_used;
 #endif
                 }
 #ifdef STRATA_WITH_LOOP
@@ -8395,7 +8796,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const bool fuse = !gr_unfused() && nl < LE && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
 #endif
                 const core::WeightRef* wnn = nullptr;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // also on HIP (STRATA_PF_COMBINE16)
                 const core::WeightRef* win = nullptr;
 #endif
                 if (fuse) {
@@ -8452,7 +8853,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     normed = true;
                 } else if (wnn) {
                     bool wrote = false;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // also on HIP (STRATA_PF_COMBINE16)
                     if (half == 1 && moe_combine_deferred) {
                         if (win) {
                             wrote = gr_combine_f32_write_norm_rs_inject(
@@ -8462,13 +8863,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (wrote) { std::swap(inj_cur, inj_alt); inj_ready = true; }
                         }
                         if (!wrote) {
-                            wrote = gr_combine_f32_write_norm_rs(
-                                m.R, m.Dm, m.slot_dev, m.w, m.shared, m.sg,
-                                inj_cur, HC, (const float*) wnn->data, EPS,
-                                m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                            wrote = moe_combine_dm16
+                                        ? gr_combine16_write_norm_rs(m.R, reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w,
+                                                                     m.shared, m.sg, inj_cur, HC, (const float*) wnn->data, EPS,
+                                                                     m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16)
+                                        : gr_combine_f32_write_norm_rs(
+                                              m.R, m.Dm, m.slot_dev, m.w, m.shared, m.sg,
+                                              inj_cur, HC, (const float*) wnn->data, EPS,
+                                              m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
                         }
                         if (!wrote) {
-                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
+                            if (moe_combine_dm16)
+                                moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                            else
+                                moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
                         }
                     } else if (win) {
                         wrote = gr_write_norm_rs_inject(m.R, m.bo, inj_cur, HC, (const float*) wnn->data,
@@ -9061,6 +9469,9 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             if (l < (int64_t) mp.wmma_only.size() && mp.wmma_only[(size_t) l]) { why = "a layer needs the WMMA tiles"; return 0; }
             if (!lay.native) continue;
             const auto& f = lay.fmt[(size_t) l];
+#if defined(STRATA_HAVE_Q4S)
+            if (f.gu_type == strata::core::kNativeTypeQ4s || f.d_type == strata::core::kNativeTypeQ4s) { why = "a Q4S (.strata) layer"; return 0; }
+#endif
             if (f.had_gu || f.had_d) { why = "an APR (Hadamard-folded) layer"; return 0; }
             if (f.tail_off || mmq::fp4_activations(f.gu_type)) { why = "an NVFP4 layer"; return 0; }
         }
@@ -10656,11 +11067,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         const auto t0 = std::chrono::steady_clock::now();
         // DFlash2: the window writes the taps of the prompt rows at positions >= tap_first_ and hands them to on_taps after each chunk
         const bool taps = !tap_layers_.empty() && on_taps;
-        if (taps && !strata::metal_engine::prompt_taps(tap_layers_, tap_first_, on_taps, err)) return false;
+        if (taps && !strata::metal_engine::prompt_taps(tap_layers_, tap_first_, on_taps, err, tap_block_)) return false;
         const bool ok = strata::metal_engine::prompt_run(tokens, n, pos0, embd_rows, on_chunk, err);
         if (taps) {
             std::string off_err;
-            strata::metal_engine::prompt_taps(tap_layers_, 0, {}, off_err);   // no callback after the prompt
+            strata::metal_engine::prompt_taps(tap_layers_, 0, {}, off_err, tap_block_);   // no callback after the prompt
         }
         stats_.tokens += n;
         stats_.chunks += 1;

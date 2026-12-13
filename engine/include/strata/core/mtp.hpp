@@ -19,6 +19,8 @@
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
+#include <utility>
+#include "strata/kernels/fused_gr.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
@@ -351,6 +353,16 @@ private:
     float chain_prob_[8] = {};
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
+    // HIP (STRATA_XTX_FUSE & 512): fewer launches per draft step.  hc8_: the three hyper-connection reads' down / up matrices as
+    // int8 codes + one fp32 scale per 32 (the main model's STRATA_HC_REQ8 form); fz_: q8 counters [n_embd/32], then gate, up [n_ff], sg
+    uint8_t* hc8_ = nullptr;
+    std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> hc8_off_;   ///< tensor -> (codes, scales) offsets in hc8_
+    unsigned* fz_cnt_ = nullptr;
+    float* fz_ = nullptr;
+    bool q_in_front_ = false, q_seg_done_ = false, q_nr_done_ = false;
+    uint8_t* fz_xq_ = nullptr;   // STRATA_XTX_FUSE & 33554432: the q8_1 images of the draft layer's inputs, [max_t][1 + hc][n_embd]
+    bool make_fuse(const std::vector<uint8_t>& blob, std::string& err);
+    void hc8_bind(const char* base, strata::kernels::FusedGrArgs& a) const;
     cudaStream_t cs_ = nullptr;
     cudaGraphExec_t prefill_exec_[9] = {};
     cudaGraphExec_t prefill_dev_exec_[9] = {};
@@ -366,6 +378,9 @@ private:
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
     bool native_experts_ = false;
+#if defined(STRATA_HAVE_Q4S)
+    bool q4s_experts_ = false;
+#endif
     strata::kernels::NativeExpertLayout expert_layout_{};
     uint64_t expert_blob_bytes_ = 0;
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
@@ -420,6 +435,9 @@ private:
     unsigned long long* grp_ptr_ = nullptr;
     int32_t *grp_start_ = nullptr, *grp_counts_ = nullptr;
     float* hit_xs_ = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+    float* q4s_xr_ = nullptr;
+#endif
     void* hit_scratch_ = nullptr;
     float* sh_scratch_ = nullptr;
     uint16_t* x_bf16_ = nullptr;
