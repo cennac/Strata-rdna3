@@ -91,6 +91,13 @@ template <bool FP8> __device__ __forceinline__ float q8_code(int8_t c) {
     if constexpr (FP8) return kv_fp8_to_f32((uint8_t) c);
     else return (float) c;
 }
+// The fork replaced upstream's Q8_CODE macro with the q8_code template above (b553); upstream 0.2.30's new verify
+// kernels at the foot of this file still spell it Q8_CODE(p, c), so the macro is back, verbatim (b562 merge).
+#if defined(STRATA_KV_FP8)
+#define Q8_CODE(p, c) (qsa_pools_fp8(p) ? kv_fp8_to_f32((uint8_t) (c)) : (float) (c))
+#else
+#define Q8_CODE(p, c) ((float) (c))
+#endif
 __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
     const int b = d0 / QK4_0;
