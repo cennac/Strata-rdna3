@@ -12,6 +12,8 @@
 // only (the 256 x 8 router on the logits rounds its weights differently from router_top10: q4_router_fast is false there).
 #pragma once
 
+#include "strata/core/q4_arch_switch.hpp"
+
 #include <cstdlib>
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
@@ -32,6 +34,7 @@ inline bool q4_opt_enabled() {
     }();
     if (env_off) return false;
     if (strata::core::rdna23_active()) return true;   // upstream 0.2.29: the RX 7900 XT / RX 6700 XT bundle (STRATA_RDNA23=1)
+    if (strata::core::q4_arch_enabled()) return true; // upstream 0.2.30: the STRATA_Q4_ARCH=1 gate (q4_arch_switch.hpp); the XTX matches neither gate and stays on the fork's opt-in below
 #if defined(STRATA_HALO_Q4_BUILD)
     return strata::core::halo_q4_active();   // the Strix Halo build: upstream's gate (STRATA_HALO_Q4=1 on a gfx1151); a build without STRATA_HALO_Q4_BUILD never asks
 #else
@@ -46,12 +49,12 @@ inline bool q4_opt_enabled() {
 constexpr bool q4_opt_enabled() { return false; }
 #endif
 
-/// a q4_lite speed-up that does not round exactly as the path it replaces (upstream 0.2.29): on CUDA and the fork's opt-in HIP builds whenever
-/// q4_opt_enabled() (as before); in the HIP Strix Halo build not under STRATA_HALO_Q4_EXACT=1
+/// a q4_lite speed-up that does not round exactly as the path it replaces: on CUDA and the fork's opt-in HIP builds whenever
+/// q4_opt_enabled() (as before); on the HIP Strix Halo build not under STRATA_HALO_Q4_EXACT=1, and under STRATA_Q4_ARCH=1 not under STRATA_Q4_ARCH_EXACT=1 / STRATA_EXACT=1
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
-inline bool q4_opt_lossy() { return q4_opt_enabled() && !halo_q4_exact(); }
+inline bool q4_opt_lossy() { return q4_opt_enabled() && !halo_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
 #else
-inline bool q4_opt_lossy() { return q4_opt_enabled(); }
+inline bool q4_opt_lossy() { return q4_opt_enabled() && !(q4_arch_enabled() && q4_arch_exact()); }
 #endif
 
 /// The Qwen4-35B-A3B router handles 256 experts and selects eight (the fused router and plan kernels exist for this shape only).  The fork keeps the
