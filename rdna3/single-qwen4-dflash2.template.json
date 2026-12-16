@@ -81,8 +81,8 @@
     "STRATA_MTP_STAGE0": "1",
     "STRATA_NO_ARENA_THP": "1",
     "STRATA_PA_PAIR": "1",
+    "STRATA_PARK_ASYNC": "1",
     "STRATA_PEER_TRANSPORT": "host",
-    "STRATA_PF_COMBINE16": "1",
     "STRATA_PF_HCDOWN": "1",
     "STRATA_PF_HC_EXPAND": "1",
     "STRATA_PF_SG_DOT": "1",
@@ -105,9 +105,9 @@
   "log": "@RUN_DIR@/qwen4-dflash2-engine.log",
   "deployment": {
     "framework": "Strata",
-    "version": "0.2.30",
-    "engine_version": "0.1.79",
-    "optimization": "one RX 7900 XTX, DFlash2 drafter, every expert resident, 160k draft vocabulary, the prompt and decode switch sets, the hyper-connection scratch in the shared region",
-    "revision": "qwen4-single-dflash2-20261216a"
+    "version": "0.2.32",
+    "engine_version": "0.1.81",
+    "optimization": "one RX 7900 XTX, DFlash2 drafter, every expert resident, 160k draft vocabulary, shared hyper-connection scratch, asynchronous conversation parking",
+    "revision": "qwen4-single-dflash2-20261216c"
   }
 }
