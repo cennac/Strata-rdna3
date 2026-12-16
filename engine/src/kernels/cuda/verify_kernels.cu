@@ -3204,7 +3204,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     }
 }
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_Q4_OPT)   // RDNA3 (the fork): with its opt-in (-DSTRATA_HIP_Q4_OPT=ON) the m4 / m8 kernels build on HIP too, as before 0.2.32
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
 __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const float* logits_, int32_t* ids_, float* weights_, int n_tok,
@@ -4891,9 +4891,9 @@ bool route_and_plan_256x8_supported() {
 #if !defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
     if (strata::core::r9700_q4_active() &&
         strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_PLAN", true)) return true;
-    // RDNA3 (the fork, b554 / b565): before upstream 0.2.32 the fork compiled this region for HIP itself, with m4 / m8 kernels for 2..8
-    // tokens; upstream keeps only t1 and w64 HIP-capable, so an RDNA3 card with the fork's opt-in (-DSTRATA_HIP_Q4_OPT=ON, every card)
-    // takes those.  STRATA_Q4_ROUTE_PLAN=0 is the two-launch path again, for an A/B on one binary.
+    // RDNA3 (the fork, b554 / b565): before upstream 0.2.32 the fork compiled this region for HIP itself; a card with the fork's opt-in
+    // (-DSTRATA_HIP_Q4_OPT=ON, every card) still takes the fused route and plan (t1 / m4 / m8 below).  STRATA_Q4_ROUTE_PLAN=0 is the
+    // two-launch path again, for an A/B on one binary.
     static const char* knob = std::getenv("STRATA_Q4_ROUTE_PLAN");
     if (knob != nullptr && knob[0] == '0') return false;
     return strata::core::q4_opt_enabled();
@@ -4910,6 +4910,17 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     if (n_tok == 1) {
         route_and_plan_256x8_t1_kernel<<<dim3(1), dim3(32), 0, st>>>(
             logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+    } else if (!strata::core::r9700_q4_active() && n_tok <= 8) {
+        // RDNA3 (the fork, b554 / b565): the chain of the fork's own builds, t1 / m4 / m8.  Upstream's w64 kernel is not
+        // deterministic on an RX 7900 XTX (resident_plan_parity: every repeat of n_tok 2..8 gives another plan), so an RDNA3
+        // card takes it only past 8 tokens, where the fork's builds took it too.
+        if (n_tok <= 4) {
+            route_and_plan_256x8_m4_kernel<<<dim3(1), dim3(32, n_tok), 0, st>>>(
+                logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+        } else {
+            route_and_plan_256x8_m8_kernel<<<dim3(1), dim3(32, n_tok), 0, st>>>(
+                logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+        }
     } else {
         static const int vsort_mode = strata::core::r9700_q4_active() ? strata::core::r9700_q4_env_int("STRATA_R9700_Q4_MOE_VSORT", 2) : 0;   // vsort is the R9700's kernel
         if (vsort_mode > 0 && n_tok <= 64) {
