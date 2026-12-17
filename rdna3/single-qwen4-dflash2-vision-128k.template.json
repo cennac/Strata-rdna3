@@ -109,8 +109,8 @@
   "log": "@RUN_DIR@/qwen4-128k-engine.log",
   "deployment": {
     "framework": "Strata",
-    "version": "0.2.32",
-    "engine_version": "0.1.81",
+    "version": "0.2.33",
+    "engine_version": "0.1.83",
     "optimization": "one RX 7900 XTX, DFlash2 drafter, every expert resident, 160k draft vocabulary, shared hyper-connection scratch, asynchronous conversation parking, CPU vision, 128K context with 32K resident KV",
     "revision": "qwen4-vision-128k-20261216"
   },
