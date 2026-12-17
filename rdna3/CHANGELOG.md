@@ -3,6 +3,7 @@
 ## v0.2.32：合入上游 v0.2.32（引擎 0.1.81）（2026-12-16）
 
 - 新增[单卡 Qwen4 识图配置与实测](benchmarks/2026-12-16-qwen4-vision.md)。CPU 编码图片，保留全部专家，视觉模板试用 STRATA_PREFILL_RING=192。
+- 新增[128K 单路识图模板](single-qwen4-dflash2-vision-128k.template.json)和[单路、双路实测](benchmarks/2026-12-16-qwen4-128k-pair.md)。单路保留 10240 个专家，显存驻留 32768 个 KV 单元。
 
 - [gfx1100 GDN FP16 实验](benchmarks/2026-12-16-qwen4-gdn.md)适配 #9518。仅显式开启 STRATA_GDN_FUSE 和 STRATA_GDN_CHUNKED 时使用。固定文本解码平均 +0.15%，自由续写变化，保持默认关闭。
 
