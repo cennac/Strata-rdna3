@@ -759,6 +759,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # the HC write-back kernel timed at the prompt path's shapes with an output checksum (not a ctest; STRATA_GRW_V picks a variant)
     add_executable(hip_prefill_gr_write_bench tests/hip/prefill_gr_write_bench.cpp)
     target_link_libraries(hip_prefill_gr_write_bench PRIVATE strata_prefill strata_hip_runtime)
+
+    # the hyper-connection up projection + mix (gr_upmix) at the prompt path's shape: checksums of its outputs, so the blocks the
+    # environment picks are compared bit for bit; --ref checks them against an FP64 host reference (GPU, synthetic, no model)
+    add_executable(hip_prefill_gr_upmix_bench tests/hip/prefill_gr_upmix_bench.cpp)
+    target_link_libraries(hip_prefill_gr_upmix_bench PRIVATE strata_prefill strata_hip_runtime)
     # #6776: the fused write-back + norm against gr_write + gr_norm_rs, bitwise (R, rs, the BF16 / low / FP16 images); skips without a card
     add_executable(hip_prefill_gr_write_norm_parity tests/hip/prefill_gr_write_norm_parity.cpp)
     target_link_libraries(hip_prefill_gr_write_norm_parity PRIVATE strata_prefill strata_hip_runtime)

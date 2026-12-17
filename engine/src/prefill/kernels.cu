@@ -4164,6 +4164,146 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
     }
 }
 
+// The hyper-connection read's up projection with gr_mix_r as its epilogue on a 64-token x 64-column block: the R9700 kernel's
+// shape (gr_upmix_d64_r9700_kernel below) on the gfx11 fragments (a lane's 16 consecutive k of a row, the C rows 2 i + hi; no
+// in-row swap here, that is RDNA 4's 8-element fragment layout).  A block is 256 threads = 8 waves: 4 token tiles x 2 column
+// groups of 32 columns; its LDS is 25 KiB, so two blocks share a CU (the 256 x 16 block above: 33.8 KiB, one).  The epilogue
+// reads R and writes the three images in whole rows (8 threads a row, 8 columns each; the 256 x 16 block reads 64-byte and
+// writes 32-byte pieces of a row), the gates handed over in LDS.  Every stream sums its 16 k tiles in the 256 x 16 block's
+// order and the epilogue is gr_mix_r_kernel's expression on an fp32 gate: the same bits (hip_prefill_gr_upmix_bench compares
+// the checksums of both blocks at every T).  The launcher takes it from STRATA_HC_UPMIX_D64_MIN_T tokens up; below that the
+// 256 x 16 block is the faster one (a block stages all 4 streams' 64 w_up rows whatever T is).
+constexpr int UD_T = 64, UD_D = 64, UD_K = 32, UD_LDK = 40;   // tokens a block, columns a block, k staged a step, a staged row (32 k + 8)
+union UpmixD64Smem11 {
+    struct {
+        uint16_t sA[UD_T][UD_LDK];
+        uint16_t sB[HC * UD_D][UD_LDK];
+    } mma;                        // 5,120 + 20,480 B
+    float sGate[UD_T][UD_D];      // 16,384 B: one stream's gates at a time, 64 rows x 64 columns (a row 256 bytes: the epilogue's float4 reads aligned)
+};
+__global__ void __launch_bounds__(256, 2) gr_upmix_d64_gfx11_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
+                                                                   const float* __restrict__ R, const float* __restrict__ rs,
+                                                                   const float* __restrict__ w, float* __restrict__ mixed,
+                                                                   uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
+                                                                   int64_t T) {
+    static_assert((N % UD_D) == 0 && (LR % UD_K) == 0, "gr_upmix_d64_gfx11_kernel requires N % 64 == 0 and LR % 32 == 0");
+    __shared__ __align__(16) UpmixD64Smem11 S;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wt = wave >> 1, wd = wave & 1;   // 4 token tiles x 2 column groups (32 columns each: two 16-column tiles)
+    const int64_t t0 = (int64_t) blockIdx.y * UD_T;
+    const int d0 = blockIdx.x * UD_D;
+    const bool f16 = g_act_f16 != 0;   // uniform: the FP16 prompt path
+    um_f8 acc[HC][2];
+#pragma unroll
+    for (int c = 0; c < HC; ++c)
+#pragma unroll
+        for (int dt = 0; dt < 2; ++dt) acc[c][dt] = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int ks = 0; ks < LR; ks += UD_K) {
+        // the step's 1280 eight-element pieces: A's 256 (64 tokens x 4), then B's 1024 (4 streams x 64 columns x 4)
+#pragma unroll
+        for (int i = tid; i < UD_T * 4 + HC * UD_D * 4; i += 256) {
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (i < UD_T * 4) {
+                const int r = i >> 2, q = i & 3;
+                if (t0 + r < T) v = __ldg(reinterpret_cast<const uint4*>(lo16 + (t0 + r) * LR + ks + 8 * q));
+                *reinterpret_cast<uint4*>(&S.mma.sA[r][8 * q]) = v;
+            } else {
+                const int j = i - UD_T * 4, c = j >> 8, r = (j >> 2) & (UD_D - 1), q = j & 3, row = c * UD_D + r;
+                v = __ldg(reinterpret_cast<const uint4*>(wu + (size_t) (c * N + d0 + r) * LR + ks + 8 * q));
+                if (f16) {
+                    uint32_t* w32 = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        w32[e] = (uint32_t) bf_to_hf_conv((uint16_t) (w32[e] & 0xffffu)) |
+                                 ((uint32_t) bf_to_hf_conv((uint16_t) (w32[e] >> 16)) << 16);
+                }
+                *reinterpret_cast<uint4*>(&S.mma.sB[row][8 * q]) = v;
+            }
+        }
+        __syncthreads();
+        const int qa = 16 * wt + l16;   // this wave's A row (its token's row of the block)
+#pragma unroll
+        for (int kk = 0; kk < UD_K / 16; ++kk) {
+#pragma unroll
+            for (int dt = 0; dt < 2; ++dt) {
+                const int qb = 32 * wd + 16 * dt + l16;   // this lane's B row of the column tile dt
+                if (f16) {
+                    const um_h16 a = um_frag_h(&S.mma.sA[qa][16 * kk]);
+#pragma unroll
+                    for (int c = 0; c < HC; ++c)
+                        acc[c][dt] = um_wmma_h(a, um_frag_h(&S.mma.sB[c * UD_D + qb][16 * kk]), acc[c][dt]);
+                } else {
+                    const um_b16 a = um_frag(&S.mma.sA[qa][16 * kk]);
+#pragma unroll
+                    for (int c = 0; c < HC; ++c)
+                        acc[c][dt] = um_wmma(a, um_frag(&S.mma.sB[c * UD_D + qb][16 * kk]), acc[c][dt]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    // the epilogue: the waves' gates of one stream to LDS, then 8 threads a row over two 32-row halves - a thread's 8 contiguous
+    // columns of R, of the norm weight, of the gate, and of the three images
+    const int et = tid >> 3, ed = (tid & 7) * 8;
+    const int64_t tg0 = t0 + et, tg1 = t0 + et + 32;
+    const bool ok0 = tg0 < T, ok1 = tg1 < T;
+    float sum0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, sum1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        if (c > 0) __syncthreads();   // the gates of stream c - 1 have been read
+#pragma unroll
+        for (int dt = 0; dt < 2; ++dt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                S.sGate[16 * wt + 2 * i + hi][32 * wd + 16 * dt + l16] = sigm(acc[c][dt][i]);
+        }
+        __syncthreads();
+        const float4 w0 = *reinterpret_cast<const float4*>(w + (size_t) c * N + d0 + ed);
+        const float4 w1 = *reinterpret_cast<const float4*>(w + (size_t) c * N + d0 + ed + 4);
+        const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        auto accum_tok = [&](int64_t tg, int tloc, float (&sm)[8]) {
+            const float rs_c = rs[tg * HC + c];
+            const float4 g0 = *reinterpret_cast<const float4*>(&S.sGate[tloc][ed]);
+            const float4 g1 = *reinterpret_cast<const float4*>(&S.sGate[tloc][ed + 4]);
+            const float4 r0 = *reinterpret_cast<const float4*>(R + tg * D + c * N + d0 + ed);
+            const float4 r1 = *reinterpret_cast<const float4*>(R + tg * D + c * N + d0 + ed + 4);
+            const float rv[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+            const float gv[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sm[k] = fmaf(rv[k] * rs_c * wv[k], gv[k], sm[k]);   // gr_mix_r_kernel's order
+        };
+        if (ok0) accum_tok(tg0, et, sum0);
+        if (ok1) accum_tok(tg1, et + 32, sum1);
+    }
+    auto store_tok = [&](int64_t tg, float (&sm)[8]) {
+        const float inv_hc = 1.0f / (float) HC;   // HC is a power of two: the same as S23's division
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sm[k] *= inv_hc;
+        if (mixed) {
+            *reinterpret_cast<float4*>(mixed + tg * N + d0 + ed) = make_float4(sm[0], sm[1], sm[2], sm[3]);
+            *reinterpret_cast<float4*>(mixed + tg * N + d0 + ed + 4) = make_float4(sm[4], sm[5], sm[6], sm[7]);
+        }
+        if (mixed16) {
+            uint4 pk;
+            pk.x = (uint32_t) act16(sm[0]) | ((uint32_t) act16(sm[1]) << 16);
+            pk.y = (uint32_t) act16(sm[2]) | ((uint32_t) act16(sm[3]) << 16);
+            pk.z = (uint32_t) act16(sm[4]) | ((uint32_t) act16(sm[5]) << 16);
+            pk.w = (uint32_t) act16(sm[6]) | ((uint32_t) act16(sm[7]) << 16);
+            *reinterpret_cast<uint4*>(mixed16 + tg * N + d0 + ed) = pk;
+        }
+        if (mixed_h) {
+            uint4 pk;
+            pk.x = (uint32_t) hf(sm[0]) | ((uint32_t) hf(sm[1]) << 16);
+            pk.y = (uint32_t) hf(sm[2]) | ((uint32_t) hf(sm[3]) << 16);
+            pk.z = (uint32_t) hf(sm[4]) | ((uint32_t) hf(sm[5]) << 16);
+            pk.w = (uint32_t) hf(sm[6]) | ((uint32_t) hf(sm[7]) << 16);
+            *reinterpret_cast<uint4*>(mixed_h + tg * N + d0 + ed) = pk;
+        }
+    };
+    if (ok0) store_tok(tg0, sum0);
+    if (ok1) store_tok(tg1, sum1);
+}
 // STRATA_R9700_Q4 (gfx1201): RDNA 4 wave32 WMMA fused HC up + gr_mix_r (eliminates 134 MB/sublayer `gated` write+read!).
 typedef __bf16   um_b8 __attribute__((ext_vector_type(8)));
 typedef _Float16 um_h8 __attribute__((ext_vector_type(8)));
@@ -5155,6 +5295,26 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     });
     if (T <= 0) return false;
     if (gfx11) {
+        // b568: the 64 x 64 block (gr_upmix_d64_gfx11_kernel, the same bits) from STRATA_HC_UPMIX_D64_MIN_T tokens up - two
+        // blocks a CU and whole-row R reads make it the faster one on long chunks, below that the 256 x 16 block is.
+        // STRATA_HC_UPMIX_D64=0 keeps the 256 x 16 block everywhere.
+        static const bool d64 = [] {
+            const char* v = std::getenv("STRATA_HC_UPMIX_D64");
+            return v == nullptr || v[0] != '0';
+        }();
+        static const int64_t d64_min_t = [] {
+            const char* v = std::getenv("STRATA_HC_UPMIX_D64_MIN_T");
+            return v != nullptr ? std::atoll(v) : 8192;
+        }();
+        if (d64 && T >= d64_min_t && LR == 256 && N == 2048 && ((((uintptr_t) lo16 | (uintptr_t) w_up | (uintptr_t) R | (uintptr_t) rs |
+                                                               (uintptr_t) w_norm) & 15u) == 0) &&
+            (mixed == nullptr || (((uintptr_t) mixed) & 15u) == 0) && (mixed16 == nullptr || (((uintptr_t) mixed16) & 15u) == 0) &&
+            (mixed_h == nullptr || (((uintptr_t) mixed_h) & 15u) == 0)) {
+            gr_upmix_d64_gfx11_kernel<<<dim3(N / UD_D, (unsigned) ((T + UD_T - 1) / UD_T)), 256, 0, (cudaStream_t) stream>>>(
+                lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+            check("gr_upmix_d64");
+            return true;
+        }
         gr_upmix_kernel<<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (cudaStream_t) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
         check("gr_upmix");
