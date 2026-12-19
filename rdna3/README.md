@@ -39,6 +39,17 @@ tok/s for Chinese and 106.90 / 166.35 tok/s for Python (one request / two
 requests combined). See the [dual-card benchmark](benchmarks/2026-12-06-qwen4-dual-mtp.md)
 and its [K2 template](dual-qwen4-k2.template.json).
 
+The better use of two cards for Qwen4 is two data-parallel replicas of the
+single-card configuration ([replicas template](dual-qwen4-replicas.template.json):
+`"gpu": [0, 1]`, `"replicas": 2`, no layer split, no `HIP_VISIBLE_DEVICES`), one
+engine per card with its own CPU cores. On two RX 7900 XTX with engine 0.1.84 it
+measures 226 / 290 tok/s for one request (Chinese / code) and 433 / 611 for two
+requests combined, each request at its single-request speed, both cards at 0%
+between requests. A layer split makes one request 3% to 5% slower and only pays
+on long prompts (both cards' links read the prompt: +50%). The templates set
+`GPU_MAX_HW_QUEUES=3` since 2026-12-19: 8 kept the card 100% busy between
+requests at the same speed. See the [two-card record](benchmarks/2026-12-19-two-cards-queues.md).
+
 The fork also builds this path itself: the main engine with
 `-DSTRATA_GEOMETRY=q4_lite -DSTRATA_HIP_Q4_OPT=ON` (engine 0.1.77) is faster than
 the released engine, and its gfx11 default table leaves `STRATA_ATTN_LANECELL`

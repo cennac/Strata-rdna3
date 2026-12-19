@@ -62,7 +62,7 @@
     "@ROCM_DIR@/lib/llvm/lib"
   ],
   "env": {
-    "GPU_MAX_HW_QUEUES": "8",
+    "GPU_MAX_HW_QUEUES": "3",
     "STRATA_BATCH_SELF_COMMIT": "0",
     "STRATA_COMBINE_CPU": "1",
     "STRATA_EXPDEC": "0",
