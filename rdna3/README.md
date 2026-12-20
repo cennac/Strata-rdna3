@@ -46,15 +46,17 @@ and its [K2 template](dual-qwen4-k2.template.json).
 The better use of two cards for Qwen4 is two data-parallel replicas of the
 single-card configuration ([replicas template](dual-qwen4-replicas.template.json):
 `"gpu": [0, 1]`, `"replicas": 2`, no layer split, no `HIP_VISIBLE_DEVICES`), one
-engine per card with its own CPU cores. On two RX 7900 XTX with engine 0.1.84 it
-measures 226 / 290 tok/s for one request (Chinese / code) and 433 / 611 for two
-requests combined, each request at its single-request speed, both cards at 0%
-between requests. A layer split makes one request 3% to 5% slower and only pays
-on long prompts (both cards' links read the prompt: +50%). The templates set
-`GPU_MAX_HW_QUEUES=3` since 2026-12-19: 8 kept the card 100% busy between
-requests at the same speed. See the [two-card record](benchmarks/2026-12-19-two-cards-queues.md).
-The replicas template was not re-measured on v0.2.35 and keeps v0.2.34 in its
-version block.
+engine per card with its own CPU cores. On two RX 7900 XTX it measures 226 / 290
+tok/s for one request (Chinese / code); with two requests at once each stays at
+its single-request speed (227 / 206 and 290 / 321), which is 405 / 575 tok/s
+over the batch wall time and 433 / 611 as the sum of the two. Both cards sit at
+0% between requests. The v0.2.35 build (engine 0.1.85) measures the same
+(405 / 576 over the batch wall time). A layer split makes one request 3% to 5%
+slower and only pays on long prompts (both cards' links read the prompt: +50%).
+The templates set `GPU_MAX_HW_QUEUES=3` since 2026-12-19: 8 kept the card 100%
+busy between requests at the same speed. See the
+[two-card record](benchmarks/2026-12-19-two-cards-queues.md) and the two-card
+section of the v0.2.35 record below.
 
 On one RX 7900 XTX (PULSE card, PCIe 3.0 ×8), the
 [single-card DFlash2 template](single-qwen4-dflash2.template.json) as written
