@@ -92,7 +92,7 @@ Qwen3.8-Flash-Next IQ3_S，每个请求输出 1,024 token，同一组频率和�
 
 ### 测试机器
 
-- 显卡：AMD Radeon RX 7900 XTX 24 GB ×2（Navi 31，gfx1100），Sapphire，两张型号不同：一张白金版（PULSE），一张涡轮版。主板 Z490，每张卡接 CPU 的 8 条通道，链路为 PCIe 3.0 ×8。涡轮卡限制在 2300 MHz / 231 W，白金卡 2500 MHz / 272 W。
+- 显卡：AMD Radeon RX 7900 XTX 24 GB ×2（Navi 31，gfx1100），Sapphire，两张型号不同：一张白金版（PULSE），一张涡轮版。主板 Z490，每张卡接 CPU 的 8 条通道，链路为 PCIe 3.0 ×8。现役策略里涡轮卡限制在 2300 MHz / 231 W，白金卡 2500 MHz / 272 W；同一频率下两张卡同速，功耗上限不是瓶颈，见[功耗上限与频率上限的实测](rdna3/benchmarks/2026-12-20-xtx-power-clock-policy.md)。
 - CPU：Intel Core i9-10900T ES（工程样品；系统报 "Genuine Intel CPU 0000"，不报型号），10 核 20 线程，支持 AVX2，不支持 AVX-512。模板用 12 个线程组成 CPU 专家池（在这台机器上其中 9 个各占一个物理核，另外 3 个不绑定），1 个线程跑主机循环。
 - 内存：96 GB DDR4-2933。
 - 系统：Ubuntu 26.04.1 LTS；ROCm 10.1.0（HIP 7.16）。

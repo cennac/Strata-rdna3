@@ -58,6 +58,20 @@ busy between requests at the same speed. See the
 [two-card record](benchmarks/2026-12-19-two-cards-queues.md) and the two-card
 section of the v0.2.35 record below.
 
+The figures on this page were taken with the host's card policy: the PULSE card
+capped at 2500 MHz / 272 W, the blower card at 2300 MHz / 231 W. The power cap
+does not limit decode: at 2300 MHz the blower card draws about 200 W and runs at
+the same speed from 231 to 402 W. The clock limit sets the speed, and at the
+same clock the two cards measure the same (Chinese / code, one request): 219.4 /
+291.4 at 2300 MHz, 226.6 / 302.5 at 2500, 232.8 / 312.0 at 2700, 238.5 / 320.3
+at 2900, with prefill levelling off at 2900. Under two minutes of continuous
+generation the blower card's firmware holds the fan at its 4,100 rpm acoustic
+target from 2500 MHz up and its junction reaches 95 °C at 2500 MHz, 101 °C at
+2700 and 109 °C at 2900; the PULSE card runs 2900 MHz at 2,000 rpm and 96 °C.
+Quieter fan settings are honoured by the blower card's 2026-12 VBIOS but do not
+keep 2700 MHz cool. See the
+[power and clock record](benchmarks/2026-12-20-xtx-power-clock-policy.md).
+
 On one RX 7900 XTX (PULSE card, PCIe 3.0 ×8), the
 [single-card DFlash2 template](single-qwen4-dflash2.template.json) as written
 on the v0.2.35 build (engine 0.1.85) measures 227.1 / 301.1 tok/s for Chinese
