@@ -1,8 +1,12 @@
 # rdna3
 
-The v0.2.28 main branch uses engine 0.1.75.0. IQ3_S is the recommended daily
-profile on the measured dual RX 7900 XTX rig. The migration, the three-build
-window against the serving v0.2.24 binary, the single-card settings and the
+The `main` branch is upstream v0.2.35 (engine 0.1.85) with this repository's
+RDNA3 changes. Qwen4-35B-A3B on one RX 7900 XTX is the configuration the rig
+serves, and the three single-card Qwen4 templates were measured on this
+version. The Flash-Next templates still pin v0.2.28-rdna3.1 (engine 0.1.75.0),
+the last version they were measured on, when IQ3_S was the recommended daily
+profile on the two-card rig. The v0.2.28 migration, the three-build window
+against the serving v0.2.24 binary, the single-card settings and the
 single-card template are recorded in the
 [v0.2.28 benchmark](benchmarks/2026-12-05-v0228-iq3s.md).
 
@@ -49,6 +53,33 @@ between requests. A layer split makes one request 3% to 5% slower and only pays
 on long prompts (both cards' links read the prompt: +50%). The templates set
 `GPU_MAX_HW_QUEUES=3` since 2026-12-19: 8 kept the card 100% busy between
 requests at the same speed. See the [two-card record](benchmarks/2026-12-19-two-cards-queues.md).
+The replicas template was not re-measured on v0.2.35 and keeps v0.2.34 in its
+version block.
+
+On one RX 7900 XTX (PULSE card, PCIe 3.0 ×8), the
+[single-card DFlash2 template](single-qwen4-dflash2.template.json) as written
+on the v0.2.35 build (engine 0.1.85) measures 227.1 / 301.1 tok/s for Chinese
+and code (one request, greedy, second round of each load) and 311.2 / 293.3
+after 7,891 / 32,587 input tokens, with the prompt read at 5,097 / 5,951
+tok/s. It is the same speed as the v0.2.34 build (within 1% on all six lanes,
+same window), with identical texts; the earlier records have v0.2.33 level with
+v0.2.34. On the v9 bank it scores 79/100 with all
+100 answers identical to v0.2.34. Upstream v0.2.35 as released, the same
+template and `--vram-reserve-mib 1900`, gives 161.7 / 233.1 / 245.5 / 204.6
+(prompt read 3,559 / 4,136). Upstream's change for this card in v0.2.35 is
+`STRATA_SPEC_COST=1` by default, a switch the template sets explicitly; on the
+stock engine it makes no measurable difference. Most of the stock engine's
+deficit on Chinese is residency: on a 24 GB card it keeps 9,080 of the 10,240
+experts, because its packed copy of the dense Q8_0 matrices takes 1,275 MiB
+more than this fork's in-place packing, which upstream enables on CUDA only,
+and with the lowest reserve tested (1200 MiB) it reaches 9,440. Held to the
+stock engine's residency, the fork build decodes Chinese at the same speed;
+its kernel lead is in the prompt read (+34% to +40%) and in code and
+long-prompt decode (+11% to +22%). The
+[v0.2.35 record](benchmarks/2026-12-20-qwen4-single-v0235.md) has the three
+columns, the residency sweep and the stock settings; the
+[v0.2.34 record](benchmarks/2026-12-18-qwen4-single-v0234.md) has the decode
+time per window and the candidates that did not pay.
 
 The fork also builds this path itself: the main engine with
 `-DSTRATA_GEOMETRY=q4_lite -DSTRATA_HIP_Q4_OPT=ON` (engine 0.1.77) is faster than
