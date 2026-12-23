@@ -20,7 +20,7 @@ __device__ __forceinline__ int signed_byte(uint32_t word, int lane) {
 // CUDA's signed __dp4a: four signed byte products accumulated modulo 2^32.
 __device__ __forceinline__ int dp4a(int a, int b, int c) {
 #if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
-     defined(__gfx1151__) || defined(__gfx1200__) || \
+     defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1200__) || \
      defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_sudot4)
     // RDNA3 and RDNA4 expose the signed/unsigned dot4 form (v_dot4_i32_iu8). Mark
     // both packed operands signed to preserve CUDA __dp4a semantics; keep the
@@ -152,6 +152,36 @@ __device__ __forceinline__ unsigned long long match_any_sync(MaskT mask, T value
     static_assert(std::is_integral<MaskT>::value && sizeof(MaskT) == 8, "The mask must be a 64-bit integer.");
     require_full_wave_mask(static_cast<uint32_t>(mask));
     return __match_any(value);
+}
+
+
+__device__ __forceinline__ int any_sync(uint32_t mask, int predicate) {
+    require_full_wave_mask(mask);
+    return __any(predicate);
+}
+
+// Exact wave32 emulation of CUDA's __match_any_sync(0xffffffffu, value).
+// Fast 9-bit ballot path covers [-256, 255] (including 0..255 expert IDs and -2..-33 sentinels)
+// with zero shared memory and zero barriers; arbitrary 32-bit ints fall back to 32-bit ballot.
+__device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
+    require_full_wave_mask(mask);
+    const unsigned u = static_cast<unsigned>(value);
+    unsigned m = 0xffffffffu;
+    if (__all((value >= -256) & (value < 256))) {
+#pragma unroll
+        for (int b = 0; b < 9; ++b) {
+            const unsigned bit = (u >> b) & 1u;
+            const unsigned bal = static_cast<unsigned>(__ballot(static_cast<int>(bit)));
+            m &= bit ? bal : ~bal;
+        }
+        return m;
+    }
+    for (int b = 0; b < 32; ++b) {
+        const unsigned bit = (u >> b) & 1u;
+        const unsigned bal = static_cast<unsigned>(__ballot(static_cast<int>(bit)));
+        m &= bit ? bal : ~bal;
+    }
+    return m;
 }
 
 }  // namespace strata::hip_compat

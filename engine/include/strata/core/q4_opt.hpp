@@ -9,7 +9,7 @@
 // cards (RX 7900 XT / RX 6700 XT, rdna23_active(), strata/core/rdna23_opt.hpp) and, with -DSTRATA_HALO_Q4_BUILD=ON (off by default), the Strix Halo with
 // STRATA_HALO_Q4=1 (gfx1151, 40 CUs, integrated: strata/core/halo_q4.hpp); both are honoured here and keep upstream's refusal on every other card.  A
 // gfx1100 or any other card in a build without the fork's opt-in runs what a build without the macro ran.  STRATA_HALO_Q4_EXACT=1 keeps the bitwise parts
-// only (the 256 x 8 router on the logits rounds its weights differently from router_top10: q4_router_fast is false there).
+// only (the 256 x 8 router on the logits rounds its weights differently from router_top10: q4_router_fast is false there).  Upstream 0.2.37 additionally gates the paths on the RX 7900 XTX with STRATA_XTX_Q4=1 (xtx_q4.hpp), honoured below like the other upstream gates.
 #pragma once
 
 #include "strata/core/q4_arch_switch.hpp"
@@ -19,6 +19,9 @@
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/r9700_q4.hpp"
+#if defined(STRATA_Q4_OPT)
+#include "strata/core/xtx_q4.hpp"
+#endif
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
 #include "strata/core/halo_q4.hpp"
 #endif
@@ -29,6 +32,10 @@ namespace strata::core {
 #if defined(STRATA_Q4_OPT)
 inline bool q4_opt_enabled() {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    // The HIP q4_lite build defines STRATA_Q4_OPT only so the STRATA_RDNA23 cards (RX 7900 XT; RX 6700 XT, RX 6750 XT, RX 6700, RX 6800 XT)
+    // and the RX 7900 XTX (STRATA_XTX_Q4=1) can take these paths: on HIP they are on only where rdna23_active() / xtx_q4_active() say so,
+    // and STRATA_Q4_OPT=0 switches them off there. Every other AMD card runs what a build without the macro ran (0.1.75.1), whatever
+    // STRATA_Q4_OPT says; the compile-time-only sites (native_bf16.cu, verify_kernels.cu) ask this through their `fast` bits.
     static const bool env_off = [] {
         const char* v = std::getenv("STRATA_Q4_OPT");
         return v != nullptr && v[0] == '0';
@@ -36,7 +43,8 @@ inline bool q4_opt_enabled() {
     if (env_off) return false;
     if (strata::core::rdna23_active()) return true;   // upstream 0.2.29: the RX 7900 XT / RX 6700 XT bundle (STRATA_RDNA23=1)
     if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact()) return true;   // upstream 0.2.32
-    if (strata::core::q4_arch_enabled()) return true; // upstream 0.2.30: the STRATA_Q4_ARCH=1 gate (q4_arch_switch.hpp); the XTX matches neither gate and stays on the fork's opt-in below
+    if (strata::core::xtx_q4_active()) return true;
+    if (strata::core::q4_arch_enabled()) return true;   // upstream 0.2.30: the STRATA_Q4_ARCH=1 gate (q4_arch_switch.hpp)
 #if defined(STRATA_HALO_Q4_BUILD)
     return strata::core::halo_q4_active();   // the Strix Halo build: upstream's gate (STRATA_HALO_Q4=1 on a gfx1151); a build without STRATA_HALO_Q4_BUILD never asks
 #else
