@@ -55,13 +55,15 @@ int main() {
         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
         const auto wm     = gfx11_discrete_wmma_env(g, false);
         // Qwen4-35B-A3B (q4_lite) leaves STRATA_ATTN_LANECELL out: the row kernel is the faster form at 8 query heads a KV head
-        const size_t exact = gfx11_q4_lite_shape() ? 23 : 24;
+        const size_t exact = gfx11_q4_lite_shape() ? 25 : 26;
         CHECK(ex_lin.size() == exact);
         CHECK(ex_win.size() == exact + 2);
         CHECK(has_kv(ex_lin, "STRATA_ATTN_LANECELL", "1") == !gfx11_q4_lite_shape());
-        CHECK(wm.size() == 12);
+        CHECK(wm.size() == 13);
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
         CHECK(has_kv(ex_lin, "STRATA_GDN_PP", "2"));
+        CHECK(has_kv(ex_lin, "STRATA_ATTN_V3", "1"));
+        CHECK(has_kv(ex_lin, "STRATA_SELECT_LONG", "1"));
         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2", "1"));
         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2K", "1"));
         CHECK(has_kv(ex_lin, "STRATA_HEAD_MIX_MULTI", "1"));
@@ -72,6 +74,7 @@ int main() {
         CHECK(has_kv(ex_win, "GPU_ENABLE_PAL_SDMA", "1"));
         CHECK(has_kv(wm, "STRATA_HIP_WMMA", "1"));
         CHECK(has_kv(wm, "STRATA_SELECT_WMMA", "1"));
+        CHECK(has_kv(wm, "STRATA_PF_HCDOWN", "1"));
         CHECK(!has_kv(wm, "STRATA_GDN_CHUNKED", "1"));
         CHECK(has_kv(wm, "STRATA_PF_F16", "2"));
         CHECK(has_kv(wm, "STRATA_PF_P1A", "1"));
