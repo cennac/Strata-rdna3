@@ -7247,6 +7247,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
                              "projections are used\n");
     const bool hc_q8 = hc_req8_env && !multi_gpu;
+    uint64_t hc_q8_bytes = 0;   // ours: the split search subtracts the int8 projections' bytes
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
     void* arena = nullptr;
@@ -25816,7 +25817,8 @@ int main(int argc, char** argv) {
         // its windows then waited 3.7 + 1.0 ms a window for the CPU's experts on the first card alone - or empties the
         // pipeline for nothing once the tier has caught up.
         const char* pa_setting = std::getenv("STRATA_PIPE_ADAPT_EVERY");
-        const bool pa_auto = strata::program::batch_groups::pipe_adapt_auto(::strata::program::RuntimeConfig::value("STRATA_PIPE_ADAPT_EVERY"));
+        const bool pa_first = strata::program::batch_groups::pipe_adapt_first(pa_setting);
+        const bool pa_auto = pa_first || strata::program::batch_groups::pipe_adapt_auto(::strata::program::RuntimeConfig::value("STRATA_PIPE_ADAPT_EVERY"));
         int pipe_adapt_every = strata::program::batch_groups::pipe_adapt_every(::strata::program::RuntimeConfig::value("STRATA_PIPE_ADAPT_EVERY"));
         int64_t pa_windows = 0, pa_last = 0, pa_rounds = 0, pa_swaps = 0;
         double pa_ms = 0;
