@@ -5516,10 +5516,10 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
         // deterministic on an RX 7900 XTX (resident_plan_parity: every repeat of n_tok 2..8 gives another plan), so an RDNA3
         // card takes it only past 8 tokens, where the fork's builds took it too.
         if (n_tok <= 4) {
-            route_and_plan_256x8_m4_kernel<<<dim3(1), dim3(32, n_tok), 0, st>>>(
+            route_and_plan_256x8_m4_kernel<false><<<dim3(1), dim3(32, n_tok), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
         } else {
-            route_and_plan_256x8_m8_kernel<<<dim3(1), dim3(32, n_tok), 0, st>>>(
+            route_and_plan_256x8_m8_kernel<false><<<dim3(1), dim3(32, n_tok), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
         }
     } else {

@@ -2930,7 +2930,7 @@ bool attn_pf_dev() {   // the current card runs the STRATA_ATTN_PF kernels: a CU
         cudaFuncAttributes fa{};
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && ma == 8 && mi == 6 &&
-                        cudaFuncGetAttributes(&fa, (const void*) attn_chunk_kernel_pre75<1, 8, false, 16>) == cudaSuccess &&
+                        cudaFuncGetAttributes(&fa, (const void*) attn_chunk_kernel_pre75<1, 8, false, false, 16>) == cudaSuccess &&
                         fa.ptxVersion == 86;   // (a compute_80 PTX JIT reads binaryVersion 86, with the empty body)
         if (!ok) (void) cudaGetLastError();
         return ok;
@@ -2993,22 +2993,6 @@ int attn_kernel_mode(const QsaAttnPools& p) {
     return m;
 }
 
-// The chunk kernels' KV_MODE for these pools: attn_kv_mode, except kKvModeFp8 for int8-layout pools holding E4M3 bytes
-// (#8089: the int8 kernels have no FP8 code).  --kv fp8 and --kv k8v4 are one process-wide choice, so fp8 bytes never
-// sit in k8v4 pools; were they ever to, the K side would be misread, so that stops instead.
-int attn_kernel_mode(const QsaAttnPools& p) {
-    const int m = attn_kv_mode(p);
-#if defined(STRATA_KV_FP8)
-    if (qsa_pools_fp8(p)) {
-        if (m == 1) return kKvModeFp8;
-        if (m == 3) {
-            std::fprintf(stderr, "qsa_decode_attn: E4M3 (--kv fp8) bytes in k8v4 pools are not supported\n");
-            std::exit(1);
-        }
-    }
-#endif
-    return m;
-}
 
 // STRATA_ATTN_MERGE_V2: 1 merges with attn_merge_v2_kernel, 0 with attn_merge_kernel.  Unset it follows
 // STRATA_ATTN_DAILY (the Daily had it on by default on NVIDIA), so upstream's merger stays the default.

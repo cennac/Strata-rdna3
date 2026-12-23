@@ -6077,12 +6077,6 @@ void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_f32<Q50Block, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-// one launch, two matrices of one shape on one input: grid 2*n_out with ROWS=1 splits exactly (odd n_out
-// included; the ROWS=2 pair form would drop matrix 1's last row), and the PAIR switch only rebinds w/y, so
-// every row keeps the solo kernel's own walk, partial sums and cross-warp reduction.
-template<typename F, int NCOLS>
-void pair_launch(const typename F::Block* w1, const typename F::Block* w2, const Q81Block* x, float* y1, float* y2,
-                 int n_in, int n_out, cudaStream_t s) {
 #include "q8_tc_exact_v2.cuh"
 
 bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
@@ -6097,6 +6091,12 @@ bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
     return true;
 }
 
+// one launch, two matrices of one shape on one input: grid 2*n_out with ROWS=1 splits exactly (odd n_out
+// included; the ROWS=2 pair form would drop matrix 1's last row), and the PAIR switch only rebinds w/y, so
+// every row keeps the solo kernel's own walk, partial sums and cross-warp reduction.
+template<typename F, int NCOLS>
+void pair_launch(const typename F::Block* w1, const typename F::Block* w2, const Q81Block* x, float* y1, float* y2,
+                 int n_in, int n_out, cudaStream_t s) {
     const dim3 threads(WARP, WARPS);
     const unsigned grid = grid_pad(unsigned(2 * n_out), WARP * WARPS);
     if (s26_tsum_on())
