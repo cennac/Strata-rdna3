@@ -1,6 +1,6 @@
 # rdna3
 
-The `main` branch is upstream v0.2.35 (engine 0.1.85) with this repository's
+The `main` branch is upstream v0.2.40 (engine 0.1.92) with this repository's
 RDNA3 changes. Qwen4-35B-A3B on one RX 7900 XTX is the configuration the rig
 serves, and the three single-card Qwen4 templates were measured on this
 version. The Flash-Next templates still pin v0.2.28-rdna3.1 (engine 0.1.75.0),
@@ -92,7 +92,7 @@ and with the lowest reserve tested (1200 MiB) it reaches 9,440. Held to the
 stock engine's residency, the fork build decodes Chinese at the same speed;
 its kernel lead is in the prompt read (+34% to +40%) and in code and
 long-prompt decode (+11% to +22%). The
-[v0.2.35 record](benchmarks/2026-12-20-qwen4-single-v0235.md) has the three
+[v0.2.40 record](benchmarks/2026-12-23-qwen4-single-v0240.md) has the three
 columns, the residency sweep and the stock settings; the
 [v0.2.34 record](benchmarks/2026-12-18-qwen4-single-v0234.md) has the decode
 time per window and the candidates that did not pay.
