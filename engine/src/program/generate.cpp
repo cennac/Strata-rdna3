@@ -7249,10 +7249,9 @@ int main(int argc, char** argv) {
 #else
     const bool hc_req8_env = ::strata::program::RuntimeConfig::value("STRATA_HC_REQ8") != nullptr && std::atoi(::strata::program::RuntimeConfig::value("STRATA_HC_REQ8")) != 0;
 #endif
-    if (hc_req8_env && multi_gpu)
-        std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
-                             "projections are used\n");
-    const bool hc_q8 = hc_req8_env && !multi_gpu;
+    // ours: on a layer split every stage converts the projections of its own layers (load_stage_weights below), as
+    // before the v0.2.38 merge; upstream keeps the switch to one GPU
+    const bool hc_q8 = hc_req8_env;
     uint64_t hc_q8_bytes = 0;   // ours: the split search subtracts the int8 projections' bytes
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
@@ -7314,7 +7313,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (hc_q8) {
-            if (!wt.load_hc_q8(o.pack, hc_q8_bytes, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+            if (!wt.load_hc_q8(o.pack, hc_q8_bytes, err, 0, stage_trim ? split_at[0] : -1)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }   // ours: a trimmed first stage converts its layers only
             std::fprintf(stderr, "strata generate: STRATA_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, "
                                  "%llu MiB\n", (unsigned long long) (hc_q8_bytes >> 20));
         }
