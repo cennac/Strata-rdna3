@@ -107,8 +107,8 @@
   "log": "@RUN_DIR@/qwen4-dflash2-engine.log",
   "deployment": {
     "framework": "Strata",
-    "version": "0.2.40",
-    "engine_version": "0.1.92",
+    "version": "0.2.41",
+    "engine_version": "0.1.93",
     "optimization": "one RX 7900 XTX, DFlash2 drafter, every expert resident, 160k draft vocabulary, shared hyper-connection scratch, asynchronous conversation parking, CPU vision",
     "revision": "qwen4-vision-dflash2-20261216"
   },
