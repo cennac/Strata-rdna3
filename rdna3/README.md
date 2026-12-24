@@ -10,6 +10,17 @@ against the serving v0.2.24 binary, the single-card settings and the
 single-card template are recorded in the
 [v0.2.28 benchmark](benchmarks/2026-12-05-v0228-iq3s.md).
 
+Flash-Next on the two-card rig was re-measured on v0.2.41 with the stored
+layer-split configuration (split 26, one request). The merged line was 8–10%
+behind the v0.2.34 build, most of it because `STRATA_HC_REQ8` had stopped
+working on a layer split at the v0.2.38 merge. With the switch working again
+and `STRATA_PCIE_SIDE=1`, the v0.2.41 build matches v0.2.34 on Chinese and is
+about 4% behind on code, and leads upstream v0.2.41 as released by 47% on
+Chinese and 22% on code. The earlier note of a 35% regression compared two
+different configurations and is withdrawn. The host no longer has the memory
+for the stored two-request configuration, so these are one-request figures; see
+the [Flash-Next two-card record](benchmarks/2026-12-25-flash-next-dual-v0241.md).
+
 The home page numbers of both v0.2.28 builds come from running the public
 [template](dual-xxs.template.json) as written: 12 CPU expert workers and
 `STRATA_AUX_CPUS=auto`, no CPU list; the v0.2.24 binary of the first column
