@@ -40,6 +40,20 @@ the fork against 203.2 / 305.4 for upstream's default; texts byte-identical to
 the v0.2.43 build). See the [v0.2.44
 record](benchmarks/2026-12-26-qwen4-single-v0244.md).
 
+The Flash-Next two-card switches passed the 100-item suite on 2026-12-27 (the
+v0.2.43 build, one request): `STRATA_HC_REQ8` off reads 85, on 86 and 84 on two
+loads, on with `STRATA_PCIE_SIDE=1` 84, and upstream v0.2.43 as released 84, so
+two loads of one configuration differ by as much as any two configurations; the
+defaults are unchanged. The remaining two-card wait was traced to three flag
+spins, and five candidates aimed at them (device-side hit planning, more
+hardware queues, copy-stream priority, DMA copies) all read within the spread
+of two loads of the same configuration, so REQ8 with `STRATA_PCIE_SIDE=1` stays
+the fastest two-card setting. On one card, device-side hit planning changes
+nothing (27.1 against 27.5 ms per window): the CPU expert pool is the
+bottleneck there. `STRATA_XTX_FUSE` bit 4 must not be set on Flash-Next: with
+the mask at 132 the draft is never used and decode halves. See the
+[gates record](benchmarks/2026-12-27-flash-next-gates-waits-single.md).
+
 The home page numbers of both v0.2.28 builds come from running the public
 [template](dual-xxs.template.json) as written: 12 CPU expert workers and
 `STRATA_AUX_CPUS=auto`, no CPU list; the v0.2.24 binary of the first column

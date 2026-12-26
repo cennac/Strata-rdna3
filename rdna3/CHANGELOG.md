@@ -1,5 +1,13 @@
 # 更新记录
 
+## v0.2.44（续）：Flash-Next 的百题门、两卡等待的归因、单卡的设备侧出方案（2026-12-27）
+
+- `STRATA_HC_REQ8` 与 `STRATA_PCIE_SIDE=1` 过了百题门（题库 v9，两卡分层、并发 1，`dev/0.2.43` 的 Flash-Next 构建，与 0.2.44 的源码相同）：REQ8 关 85 / 100，开 86 / 100，开（同一配置第二次加载）84 / 100，开加 `STRATA_PCIE_SIDE=1` 84 / 100，上游 v0.2.43 原版 84 / 100。同一配置两次加载自己就差 2 题，各配置之间只差 2–4 道边缘题，13 道题五次全错——无可辨差别。默认值没动。
+- 两卡剩余差距的去向查到了：窗口剖面里每窗口 1.17 ms 的 GPU 自旋等的是三处旗标（主机出方案 waitA 0.42、PCIe 拷贝 waitB 0.47、CPU 池的行 waitCPU 0.28 ms）。对着它们试的五个候选（设备侧出方案 `STRATA_VERIFY_DEVICE_HITS=1`、`GPU_MAX_HW_QUEUES=8`、`STRATA_COPY_HIP_PRIO=1`、`--pcie-mode dma` 加高优先级）与 REQ8 + `STRATA_PCIE_SIDE=1` 的差都在同一配置两次加载的漂移里（中文 2–6%、代码 2–5%）；两卡解码是 GPU 瓶颈。REQ8 + `STRATA_PCIE_SIDE=1` 仍是最快的一档，12-25 记录里"代码侧剩下的 4–5%"不再追。
+- 单卡（存档的单卡服务配置，涡轮卡，队列 4）：设备侧出方案与基线逐项相同（每窗口 27.1 对 27.5 ms）——单卡的瓶颈是 CPU 专家池（主机每窗口 9.5–9.7 ms），门铃往返只占 0.1 ms。`STRATA_XTX_FUSE=132`（位 128 + 4）让草稿完全用不上、速度减半，Flash-Next 上不能用位 4；位 128 单独无影响。
+- HIP 上 `Verifier::init` 建流不看优先级，窗口流与 PCIe 旁路流同为默认优先级（ROCm 按优先级发硬件队列）；只有拷贝流能用 `STRATA_COPY_HIP_PRIO=1` 拿高优先级。
+- 记录：[2026-12-27-flash-next-gates-waits-single.md](benchmarks/2026-12-27-flash-next-gates-waits-single.md)。引擎代码与模板都没改。
+
 ## v0.2.44：合入上游 v0.2.44（引擎 0.1.96）（2026-12-26）
 
 - 上游只有 7 个提交、73 个文件，全是 NemoChonk（Mistral 5 Nano）在 CUDA / HIP / Intel / Metal 上的优化、版本号与下载修复；引擎里主引擎一行没动，Qwen4 与 Flash-Next 的源码与 0.2.43 逐字节相同。唯一冲突是根 AGENTS.md 的版本号行（保留本仓库版本）；静态三查全过；优化版一次编译通过。`dev/0.2.44` = 6fb21c9e8f。
