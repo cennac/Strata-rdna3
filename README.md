@@ -27,7 +27,7 @@
 
 ## RDNA3 fork
 
-本仓库在上游 Strata 之上维护面向 AMD RDNA3（gfx1100）的优化版。`main` 现在是 Strata v0.2.35（引擎 0.1.85）加本仓库的 RDNA3 优化：Qwen4-35B-A3B 的三个单卡模板在这一版上量过，是本机现在服务的配置；Flash-Next 的模板仍钉在 v0.2.28-rdna3.1，IQ3_S 是那时双 RX 7900 XTX 上的日用配置。
+本仓库在上游 Strata 之上维护面向 AMD RDNA3（gfx1100）的优化版。`main` 现在是 Strata v0.2.43（引擎 0.1.95）加本仓库的 RDNA3 优化：Qwen4-35B-A3B 的三个单卡模板在这一版上量过，是本机现在服务的配置；Flash-Next 的模板仍钉在 v0.2.28-rdna3.1，IQ3_S 是那时双 RX 7900 XTX 上的日用配置。
 
 ### 速度：上游 v0.2.29 原版与优化版
 

@@ -1,14 +1,14 @@
 # rdna3
 
-The `dev/0.2.43` branch is upstream v0.2.43 (engine 0.1.95) with this
-repository's RDNA3 changes; `main` is at v0.2.41 until that branch is merged.
-Qwen4-35B-A3B on one RX 7900 XTX is the configuration the rig serves, and the
-three single-card Qwen4 templates were measured on this version. The Flash-Next
-templates still pin v0.2.28-rdna3.1 (engine 0.1.75.0), the last version they
-were measured on, when IQ3_S was the recommended daily profile on the two-card
-rig. The v0.2.28 migration, the three-build window against the serving v0.2.24
-binary, the single-card settings and the single-card template are recorded in
-the [v0.2.28 benchmark](benchmarks/2026-12-05-v0228-iq3s.md).
+The `main` branch is upstream v0.2.43 (engine 0.1.95) with this repository's
+RDNA3 changes. Qwen4-35B-A3B on one RX 7900 XTX is the configuration the rig
+serves, and the three single-card Qwen4 templates were measured on this
+version. The Flash-Next templates still pin v0.2.28-rdna3.1 (engine 0.1.75.0),
+the last version they were measured on, when IQ3_S was the recommended daily
+profile on the two-card rig. The v0.2.28 migration, the three-build window
+against the serving v0.2.24 binary, the single-card settings and the
+single-card template are recorded in the [v0.2.28
+benchmark](benchmarks/2026-12-05-v0228-iq3s.md).
 
 Flash-Next on the two-card rig was re-measured on v0.2.41 with the stored
 layer-split configuration (split 26, one request). The merged line was 8–10%
