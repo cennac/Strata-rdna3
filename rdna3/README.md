@@ -1,6 +1,6 @@
 # rdna3
 
-The `main` branch is upstream v0.2.43 (engine 0.1.95) with this repository's
+The `main` branch is upstream v0.2.44 (engine 0.1.96) with this repository's
 RDNA3 changes. Qwen4-35B-A3B on one RX 7900 XTX is the configuration the rig
 serves, and the three single-card Qwen4 templates were measured on this
 version. The Flash-Next templates still pin v0.2.28-rdna3.1 (engine 0.1.75.0),
@@ -32,6 +32,13 @@ reads within the v0.2.41 + REQ8 build's load-to-load spread;
 `STRATA_PCIE_SIDE=1` was again the fastest arm (142.6–145.9 / 181.0–189.0 tok/s
 against 97.4–100.0 / 141.5–155.6 for upstream v0.2.43 as released). See the
 [v0.2.43 record](benchmarks/2026-12-26-qwen4-single-v0243.md).
+
+v0.2.44 changes only the NemoChonk engine and the version string: the sources
+of the Qwen4 and Flash-Next paths are byte-identical to v0.2.43, and the one
+window run on its build read the same on every lane (238.8 / 317.5 tok/s for
+the fork against 203.2 / 305.4 for upstream's default; texts byte-identical to
+the v0.2.43 build). See the [v0.2.44
+record](benchmarks/2026-12-26-qwen4-single-v0244.md).
 
 The home page numbers of both v0.2.28 builds come from running the public
 [template](dual-xxs.template.json) as written: 12 CPU expert workers and
@@ -115,8 +122,8 @@ and with the lowest reserve tested (1200 MiB) it reaches 9,440. Held to the
 stock engine's residency, the fork build decodes Chinese at the same speed;
 its kernel lead is in the prompt read (+34% to +40%) and in code and
 long-prompt decode (+11% to +22%). The
-[v0.2.43 record](benchmarks/2026-12-26-qwen4-single-v0243.md) has the three
-columns of the current build (equal to v0.2.41's); the
+[v0.2.44 record](benchmarks/2026-12-26-qwen4-single-v0244.md) has the three
+columns of the current build (equal to v0.2.43's and v0.2.41's); the
 [v0.2.41 record](benchmarks/2026-12-24-qwen4-single-v0241.md) has the three
 columns, the residency sweep and the stock settings; the
 [v0.2.34 record](benchmarks/2026-12-18-qwen4-single-v0234.md) has the decode
