@@ -27,7 +27,7 @@
 
 ## RDNA3 fork
 
-本仓库在上游 Strata 之上维护面向 AMD RDNA3（gfx1100）的优化版。`main` 现在是 Strata v0.2.35（引擎 0.1.85）加本仓库的 RDNA3 优化：Qwen4-35B-A3B 的三个单卡模板在这一版上量过，是本机现在服务的配置；Flash-Next 的模板仍钉在 v0.2.28-rdna3.1，IQ3_S 是那时双 RX 7900 XTX 上的日用配置。
+本仓库在上游 Strata 之上维护面向 AMD RDNA3（gfx1100）的优化版。`main` 现在是 Strata v0.2.43（引擎 0.1.95）加本仓库的 RDNA3 优化：Qwen4-35B-A3B 的三个单卡模板在这一版上量过，是本机现在服务的配置；Flash-Next 的模板仍钉在 v0.2.28-rdna3.1，IQ3_S 是那时双 RX 7900 XTX 上的日用配置。
 
 ### 速度：上游 v0.2.29 原版与优化版
 
@@ -266,7 +266,7 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
-<sub>Files: `Strata-0.2.41-windows-x64-setup.exe` · `Strata-0.2.41-linux-x86_64.AppImage` · `Strata-0.2.41-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.43-windows-x64-setup.exe` · `Strata-0.2.43-linux-x86_64.AppImage` · `Strata-0.2.43-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
