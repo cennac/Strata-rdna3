@@ -54,6 +54,24 @@ bottleneck there. `STRATA_XTX_FUSE` bit 4 must not be set on Flash-Next: with
 the mask at 132 the draft is never used and decode halves. See the
 [gates record](benchmarks/2026-12-27-flash-next-gates-waits-single.md).
 
+Flash-Next was measured once more on 2026-12-27/28, again on the v0.2.43 build
+and with defaults, templates and stored profiles unchanged.
+`STRATA_PCIE_SIDE=1` holds up with two concurrent requests on the stored
+two-card serving configuration (three windows, six load pairs): single-request
+Chinese reads faster in five pairs by 2.8–9.7% and code in all six by
+2.9–9.0%; the two-request aggregate reads faster in all six Chinese pairs by
+1.7–10.4% and in four code pairs by 5.5–9.2% (the other two level). At a 32K
+prompt decode reads 197 against 182–183 tok/s and at 8K the pair straddles;
+prefill is the same on both sides (4.1–4.5 s and 8.4 s). On one card the CPU
+expert pool is the bottleneck, and three zero-build switches reach it on this
+6-core host: the default multi-token rule instead of `STRATA_IQ_MT_MIN=1`
+(which costs a lone-row IQ3_S expert 0.64 against 0.46 ms here),
+`STRATA_IQ512_FUSED_MAX=4`, and `--pool-workers 6`. Together they read
+76.1 / 77.4 tok/s against 70.4–72.1 / 68.9–69.6 for the stored configuration,
+and pass the 100-item suite with the same 84 and the same items. The switches
+are in no template or stored profile yet. See the
+[two-card and CPU-pool record](benchmarks/2026-12-28-flash-next-two-card-concurrency-cpu-pool.md).
+
 The home page numbers of both v0.2.28 builds come from running the public
 [template](dual-xxs.template.json) as written: 12 CPU expert workers and
 `STRATA_AUX_CPUS=auto`, no CPU list; the v0.2.24 binary of the first column
