@@ -553,6 +553,11 @@ private:
             if (nd == 0 || nd > 4) throw std::runtime_error("GGUF: bad n_dims for " + t.name);
             t.shape.resize(nd);
             for (uint32_t d = 0; d < nd; ++d) t.shape[d] = c.read<uint64_t>();
+            // gguf-py pads shapes with trailing 1s and llama.cpp's ne() drops them; collapse them here too,
+            // or rank-count checks (the merged-row splitter's 2-D rule, the PLE table's shape check)
+            // reject files that upstream reads fine.
+            while (t.shape.size() > 1 && t.shape.back() == 1)
+                t.shape.pop_back();
             t.type = c.read<uint32_t>();
             t.offset = c.read<uint64_t>();
             tensors_.push_back(std::move(t));
