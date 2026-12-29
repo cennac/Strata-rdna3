@@ -1046,6 +1046,7 @@ private:
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                                          ///< nonfinite_row()
     int64_t nf_pos_ = -1;                                      ///< nonfinite_pos()
+    uint32_t nf_mask_ = 0;                                     ///< nonfinite row bitmask (bit t = row t holds a non-finite logit)
     uint8_t nf_rows_[strata::kernels::kVerifyMaxT] = {};       ///< nonfinite_in(): 1 per row (A20, supports >32 rows)
     void note_nonfinite(int T, const int64_t* pos_b);          ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
